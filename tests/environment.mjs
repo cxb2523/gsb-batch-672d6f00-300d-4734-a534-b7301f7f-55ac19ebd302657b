@@ -63,12 +63,34 @@ export function environment(
     return frameId;
   });
   expose('cancelAnimationFrame', (id) => frames.delete(id));
+  const resizeObservers = [];
   expose(
     'ResizeObserver',
     class {
-      observe() {}
-      disconnect() {}
-      unobserve() {}
+      constructor(callback) {
+        this.callback = callback;
+        this.targets = [];
+        this.disconnected = false;
+        resizeObservers.push(this);
+      }
+      observe(target) {
+        if (target && !this.targets.includes(target)) this.targets.push(target);
+      }
+      unobserve(target) {
+        const index = this.targets.indexOf(target);
+        if (index >= 0) this.targets.splice(index, 1);
+      }
+      disconnect() {
+        this.disconnected = true;
+        this.targets.length = 0;
+      }
+      trigger(entries) {
+        if (this.disconnected) return;
+        this.callback(
+          entries ??
+            this.targets.map((target) => ({ target, contentRect: { width: 0, height: 0 } })),
+        );
+      }
     },
   );
   const timers = new Set();
@@ -147,6 +169,7 @@ export function environment(
     window,
     failures,
     frames,
+    resizeObservers,
     async flushFrame(time = 1000) {
       const current = [...frames.values()];
       frames.clear();
