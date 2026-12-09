@@ -1,0 +1,10 @@
+allowBuilds:
+  # protobufjs postinstall (an onnxruntime-web dependency) only checks versions
+  protobufjs: false
+  # canvas (optional playcanvas dependency, Node only): unused in the browser
+  canvas: false
+  # wrangler (web deploy): these install the per-platform binary
+  esbuild: true
+  workerd: true
+minimumReleaseAgeExclude:
+  - colmap-wasm@0.1.0
