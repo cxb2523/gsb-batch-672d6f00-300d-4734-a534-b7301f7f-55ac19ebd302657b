@@ -1,0 +1,57 @@
+{
+  "name": "webgpu-bench",
+  "version": "0.9.3",
+  "description": "Run the webgpu-bench GPU benchmark suite from the command line, no browser needed.",
+  "keywords": [
+    "bandwidth",
+    "benchmark",
+    "cli",
+    "flops",
+    "gpu",
+    "webgpu"
+  ],
+  "homepage": "https://github.com/bhouston/webgpu-bench",
+  "bugs": {
+    "url": "https://github.com/bhouston/webgpu-bench/issues"
+  },
+  "license": "MIT",
+  "author": "Ben Houston (https://ben3d.ca)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bhouston/webgpu-bench.git",
+    "directory": "packages/cli"
+  },
+  "bin": {
+    "webgpu-bench": "./dist/cli.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc -w --preserveWatchOutput --noEmitOnError",
+    "start": "node dist/cli.js",
+    "test": "tsc && vitest run",
+    "test:coverage": "tsc && vitest run --coverage"
+  },
+  "dependencies": {
+    "@clidoc/core": "^1.1.1",
+    "@clidoc/yargs": "^1.1.1",
+    "@sentry/node": "^10.78.0",
+    "chalk": "^5.6.2",
+    "webgpu": "^0.6.2",
+    "webgpu-bench-core": "workspace:*",
+    "yargs": "^18.2.0",
+    "yargs-file-commands": "^2.1.0"
+  },
+  "devDependencies": {
+    "@types/yargs": "^17.0.35",
+    "@vitest/coverage-v8": "^5.0.5",
+    "@webgpu/types": "^0.1.74",
+    "vitest-command-line": "^0.9.1"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

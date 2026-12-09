@@ -1,0 +1,46 @@
+{
+  "name": "webgpu-bench-core",
+  "version": "0.9.3",
+  "description": "Benchmark suite for WebGPU's raw ceilings: memory bandwidth and fp32/fp16/int8 FLOPS.",
+  "keywords": [
+    "bandwidth",
+    "benchmark",
+    "flops",
+    "gpu",
+    "profiler",
+    "webgpu",
+    "wgsl"
+  ],
+  "homepage": "https://github.com/bhouston/webgpu-bench",
+  "bugs": {
+    "url": "https://github.com/bhouston/webgpu-bench/issues"
+  },
+  "license": "MIT",
+  "author": "Ben Houston (https://ben3d.ca)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bhouston/webgpu-bench.git",
+    "directory": "packages/core"
+  },
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc -w --preserveWatchOutput --noEmitOnError",
+    "test": "vitest run",
+    "test:browser": "vitest run --project 'browser-*'",
+    "test:chromium": "vitest run --project browser-chromium",
+    "test:webkit": "vitest run --project browser-webkit"
+  },
+  "devDependencies": {
+    "@webgpu/types": "^0.1.74"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
