@@ -649,11 +649,11 @@
       }
       const obj = bindings.get(target);
       if (!obj) {
-        throw new Error(`no renderbuffer bound to ${target}`);
+        return;
       }
       const info = webglObjectToMemory.get(obj);
       if (!info) {
-        throw new Error(`unknown renderbuffer ${obj}`);
+        return;
       }
 
       const bytesForMip = getBytesForMip(internalFormat, width, height, 1);
@@ -694,18 +694,30 @@
       return cubemapTargets.has(target);
     }
 
+    function clearBindingsForObject(obj) {
+      // Deleting a WebGL object unbinds it from every binding point it currently
+      // occupies (all texture units/targets, buffer targets, renderbuffer targets).
+      // Drop the mirrored keys as well so a later lookup can never resolve a
+      // binding to a resource whose tracking entry has already been removed.
+      for (const [key, boundObj] of bindings) {
+        if (boundObj === obj) {
+          bindings.delete(key);
+        }
+      }
+    }
+
     function getTextureInfo(target) {
       target = isCubemapFace(target) ? TEXTURE_CUBE_MAP : target;
       const bindingKey = getTextureBindingKey(target);
       const obj = bindings.get(bindingKey);
+      // A missing binding (or a binding whose tracking record is gone) means the
+      // GL call has no tracked texture to account for. Returning null lets the
+      // caller skip bookkeeping instead of throwing out of the statistics layer.
       if (!obj) {
-        throw new Error(`no texture bound to ${target} on unit ${sharedState.activeTextureUnit - TEXTURE0}`);
+        return null;
       }
       const info = webglObjectToMemory.get(obj);
-      if (!info) {
-        throw new Error(`unknown texture ${obj}`);
-      }
-      return info;
+      return info || null;
     }
 
     function updateMipLevel(info, target, level, internalFormat, width, height, depth, type) {
@@ -739,6 +751,9 @@
 
     function updateTexStorage(target, levels, internalFormat, width, height, depth) {
       const info = getTextureInfo(target);
+      if (!info) {
+        return;
+      }
       const numFaces = target === TEXTURE_CUBE_MAP ? 6 : 1;
       const baseFaceTarget = target === TEXTURE_CUBE_MAP ? TEXTURE_CUBE_MAP_POSITIVE_X : target;
       for (let level = 0; level < levels; ++level) {
@@ -766,7 +781,9 @@
       switch (target) {
         case ELEMENT_ARRAY_BUFFER: {
             const info = webglObjectToMemory.get(sharedState.currentVertexArray);
-            info.elementArrayBuffer = obj;
+            if (info) {
+              info.elementArrayBuffer = obj;
+            }
             break;
           }
         default:
@@ -792,8 +809,8 @@
         switch (target) {
           case ELEMENT_ARRAY_BUFFER:
             {
-              const info = webglObjectToMemory.get(sharedState.currentVertexArray);
-              obj = info.elementArrayBuffer;
+              const vaoInfo = webglObjectToMemory.get(sharedState.currentVertexArray);
+              obj = vaoInfo ? vaoInfo.elementArrayBuffer : null;
             }
             break;
           default:
@@ -801,7 +818,9 @@
             break;
         }
         if (!obj) {
-          throw new Error(`no buffer bound to ${target}`);
+          // No tracked buffer is bound (for example the bound buffer was deleted
+          // and the context unbound it); the GL call has no storage to account for.
+          return;
         }
         let newSize = 0;
         if (length !== undefined) {
@@ -816,7 +835,7 @@
 
         const info = webglObjectToMemory.get(obj);
         if (!info) {
-          throw new Error(`unknown buffer ${obj}`);
+          return;
         }
 
         memory.buffer -= info.size;
@@ -856,6 +875,14 @@
           return;
         }
         const [unit] = args;
+        // GL rejects an out-of-range unit and leaves the active unit unchanged,
+        // so mirror only legal enum values. This also keeps the unit/target key
+        // space bounded instead of accumulating keys for arbitrary numeric args.
+        const maxUnits = gl.getParameter(gl.MAX_COMBINED_TEXTURE_IMAGE_UNITS);
+        if (typeof unit !== 'number' || unit < TEXTURE0 ||
+            (typeof maxUnits === 'number' && maxUnits > 0 && unit >= TEXTURE0 + maxUnits)) {
+          return;
+        }
         sharedState.activeTextureUnit = unit;
       },
 
@@ -875,6 +902,9 @@
         }
         const [target, level, internalFormat, /*x*/, /*y*/, width, height, /*border*/] = args;
         const info = getTextureInfo(target);
+        if (!info) {
+          return;
+        }
         updateMipLevel(info, target, level, internalFormat, width, height, 1, UNSIGNED_BYTE);
       },
 
@@ -904,6 +934,9 @@
         }
         const [target, level, internalFormat, width, height] = args;
         const info = getTextureInfo(target);
+        if (!info) {
+          return;
+        }
         updateMipLevel(info, target, level, internalFormat, width, height, 1, UNSIGNED_BYTE);
       },
 
@@ -917,23 +950,36 @@
         }
         const [target, level, internalFormat, width, height, depth] = args;
         const info = getTextureInfo(target);
+        if (!info) {
+          return;
+        }
         updateMipLevel(info, target, level, internalFormat, width, height, depth, UNSIGNED_BYTE);
       },
 
       deleteBuffer: makeDeleteWrapper('buffer', function(obj, info) {
         memory.buffer -= info.size;
+        clearBindingsForObject(obj);
+        // A buffer can be referenced as the ELEMENT_ARRAY_BUFFER of one or more
+        // vertex arrays; deletion detaches it from all of them in GL.
+        for (const vaoInfo of webglObjectToMemory.values()) {
+          if (vaoInfo && vaoInfo.elementArrayBuffer === obj) {
+            vaoInfo.elementArrayBuffer = null;
+          }
+        }
       }),
       deleteFramebuffer: makeDeleteWrapper('framebuffer'),
       deleteProgram: makeDeleteWrapper('program'),
       deleteQuery: makeDeleteWrapper('query'),
       deleteRenderbuffer: makeDeleteWrapper('renderbuffer', function(obj, info) {
         memory.renderbuffer -= info.size;
+        clearBindingsForObject(obj);
       }),
       deleteSampler: makeDeleteWrapper('sampler'),
       deleteShader: makeDeleteWrapper('shader'),
       deleteSync: makeDeleteWrapper('sync'),
       deleteTexture: makeDeleteWrapper('texture', function(obj, info) {
         memory.texture -= info.size;
+        clearBindingsForObject(obj);
       }),
       deleteTransformFeedback: makeDeleteWrapper('transformFeedback'),
       deleteVertexArray: makeDeleteWrapper('vertexArray'),
@@ -962,9 +1008,16 @@
         }
         const [target] = args;
         const info = getTextureInfo(target);
+        if (!info || !info.mips) {
+          return;
+        }
         const baseMipNdx = info.parameters ? info.parameters.get(TEXTURE_BASE_LEVEL) || 0 : 0;
         const maxMipNdx = info.parameters ? info.parameters.get(TEXTURE_MAX_LEVEL) || 1024 : 1024;
-        const mipInfo = info.mips[baseMipNdx][0];
+        const baseMips = info.mips[baseMipNdx];
+        const mipInfo = baseMips ? baseMips[0] : null;
+        if (!mipInfo) {
+          return;
+        }
         let {width, height, depth} = mipInfo;
         const {internalFormat, type} = mipInfo;
         let level = baseMipNdx + 1;
@@ -1043,6 +1096,9 @@
         }
 
         const info = getTextureInfo(target);
+        if (!info) {
+          return;
+        }
         updateMipLevel(info, target, level, internalFormat, width, height, 1, type);
       },
 
@@ -1062,6 +1118,9 @@
         }
         const [target, level, internalFormat, width, height, depth, /*border*/, /*format*/, type] = args;
         const info = getTextureInfo(target);
+        if (!info) {
+          return;
+        }
         updateMipLevel(info, target, level, internalFormat, width, height, depth, type);
       },
 
@@ -1071,6 +1130,9 @@
         }
         const [target, pname, value] = args;
         const info = getTextureInfo(target);
+        if (!info) {
+          return;
+        }
         info.parameters = info.parameters || new Map();
         info.parameters.set(pname, value);
       },
@@ -1109,21 +1171,32 @@
       },
     };
 
-    // Makes a function that calls a WebGL function and then calls getError.
+    // True once the context is gone, either because the loss event was handled or
+    // because the underlying context already reports itself lost.
+    function isTrackingContextLost() {
+      return sharedState.isContextLost === true || sharedState.baseContext.isContextLost();
+    }
+
+    // Makes a function that forwards to the original WebGL function and then runs
+    // the matching bookkeeping hook. Hooks are skipped while the context is lost:
+    // every resource is gone and resetSharedState has already zeroed the statistics,
+    // so calls made during the lost window must not repopulate them.
     function makeErrorWrapper(ctx, funcName) {
       const origFn = ctx[funcName];
       const preCheck = preChecks[funcName] || noop;
       const postCheck = postChecks[funcName] || noop;
-      if (preCheck === noop && postChecks === noop) {
+      const extraWrapperFn = extraWrappers[funcName];
+      if (preCheck === noop && postCheck === noop && !extraWrapperFn) {
         return;
       }
       ctx[funcName] = function(...args) {
         preCheck(ctx, funcName, args);
         const result = origFn.call(ctx, ...args);
-        postCheck(ctx, funcName, args, result);
+        if (!isTrackingContextLost()) {
+          postCheck(ctx, funcName, args, result);
+        }
         return result;
       };
-      const extraWrapperFn = extraWrappers[funcName];
       if (extraWrapperFn) {
         extraWrapperFn(ctx, funcName, origGLErrorFn);
       }
