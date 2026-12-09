@@ -30,7 +30,11 @@ export default [
         // flat config doesn't skip dot-directories on its own, and its
         // multi-megabyte single-line bundles run the linter out of memory
         // rather than merely slowing it down.
-        ignores: ["dist/**", ".vscode-test-web/**"],
+        ignores: ["dist/**", ".vscode-test-web/**",
+            // Vendored, compare-patched copies of the gds-lens viewer sources
+            // and the patched engine binary: third-party code we rebuild into
+            // dist/webview, not sources this extension lints.
+            "vendor/**"],
     },
     {
         // The extension host. Pointedly *not* Node's global set: one bundle

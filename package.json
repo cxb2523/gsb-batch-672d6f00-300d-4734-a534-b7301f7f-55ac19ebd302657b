@@ -77,7 +77,8 @@
     "esbuild": "^0.28.2",
     "eslint": "^10.5.0",
     "gds-lens": "^1.8.0",
-    "globals": "^17.11.0"
+    "globals": "^17.11.0",
+    "lil-gui": "^0.21.0"
   },
   "repository": {
     "type": "git",

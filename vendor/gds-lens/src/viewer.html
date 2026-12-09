@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta http-equiv="Content-Security-Policy"
+        content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; worker-src blob:; connect-src 'self';">
+    <title>GDS Lens</title>
+    <style>
+        /* The page harness only. Everything the viewer itself draws is styled
+           inside its shadow root (see viewer.css), which is why there is so
+           little here: a host page cannot reach in, and this cannot leak out. */
+        html, body { margin: 0; padding: 0; height: 100%; background: #1a1a1a; }
+        gds-lens { display: block; width: 100%; height: 100%; }
+    </style>
+</head>
+<body>
+    <gds-lens></gds-lens>
+
+    <!-- Emscripten's output, loaded as a classic script for the
+         createGdstkModule global it defines. -->
+    <script src="gds-lens-engine.js"></script>
+    <!-- The embedder's ViewerHost. Must precede gds-lens.js, which reads
+         window.gdsLensHost as it starts. Defaults to the plain-page host; a
+         host that needs different services replaces this file, or sets
+         window.gdsLensHost itself and omits it. -->
+    <script src="gds-lens-host.js"></script>
+    <script src="gds-lens.js"></script>
+</body>
+</html>

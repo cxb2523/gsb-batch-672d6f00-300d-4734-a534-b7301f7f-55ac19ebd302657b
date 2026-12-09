@@ -44,7 +44,16 @@ class Uri {
     static joinPath(u, ...parts) {
         return new Uri(u.scheme, u.authority, path.posix.join(u.path, ...parts));
     }
-    get fsPath() { return this.path; }
+    get fsPath() {
+        // Uri.file() stores a Windows drive path as '/D:/dir/file' (the stub
+        // emulates VS Code's URI form). Node's fs on win32 treats the leading
+        // slash as rooted at the current drive, producing 'D:\\D:\\dir' ENOENTs.
+        // Convert back to a normal drive path; on POSIX the drive pattern never
+        // matches real paths and the stored path is returned unchanged.
+        const drive = /^\/([a-zA-Z]):\/(.*)$/.exec(this.path);
+        if (drive && process.platform === 'win32') return `${drive[1]}:/${drive[2]}`;
+        return this.path;
+    }
     toString() { return this.scheme + '://' + this.authority + encodeURI(this.path); }
 }
 

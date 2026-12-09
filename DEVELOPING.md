@@ -176,6 +176,21 @@ rather than loaded: `createWorker` in `src/webview-host.js` reads the
 concatenated `gdstk_wasm.js` + `wasm-worker.js` text out of the
 `#workerBundle` element in `viewer.html` and builds a blob from it.
 
+### Compare-view patches live in `vendor/gds-lens/`
+
+The compare consistency work (per-side A/B visibility for shared layers,
+A/B/both source marks, visibility-synced difference highlight, LYP
+load/unload consistency) patches the pinned gds-lens 1.8.0 viewer and engine.
+`scripts/copy-webview.mjs` therefore does more than copy the payload: it
+rebuilds `dist/webview/gds-lens.js` from the patched readable sources under
+`vendor/gds-lens/src/` (`scripts/build-viewer-bundle.mjs`, esbuild) and
+re-embeds `vendor/gds-lens/gds-lens-engine.inline.patched.wasm` into
+`dist/webview/gds-lens-engine.js` (`scripts/inline-wasm-embed.mjs`). The
+pure visibility model is `src/compare-state.cjs` (unit-tested). See
+`vendor/gds-lens/README.md` for the patch protocol, the WAT change, and the
+verification evidence. `vendor/**` is lint-ignored and not packed into the
+vsix (the rebuilt `dist/` is self-contained).
+
 ## Working on the library at the same time
 
 `gds-lens` is pinned to an exact published version, so what builds here is what

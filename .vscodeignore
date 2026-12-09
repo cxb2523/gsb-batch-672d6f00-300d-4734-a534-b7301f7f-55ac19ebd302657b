@@ -17,6 +17,10 @@ scripts/**
 # scripts/copy-webview.mjs. Nothing under src/ is read at runtime any more.
 src/**
 
+# Vendored compare patches are build input only: copy-webview rebuilds
+# dist/webview/gds-lens.js and re-embeds the patched wasm at compile time.
+vendor/**
+
 # gds-lens is a production dependency, so vsce would otherwise pack the whole
 # package (C++ sources, submodules, its own node_modules) into the .vsix. The
 # only part the extension needs is dist/webview/, and that is already copied

@@ -9,11 +9,22 @@
 // Copying rather than reaching into node_modules/ through asWebviewUri keeps
 // localResourceRoots and .vscodeignore simple: everything the webview loads
 // lives under dist/, and node_modules never has to ship inside the .vsix.
+//
+// The copied payload is then patched for the compare-view consistency work:
+//   1. gds-lens.js is rebuilt from the vendored, compare-patched readable
+//      sources under vendor/gds-lens/src (per-side A/B visibility, source
+//      marks on shared rows, model-driven diff sync).
+//   2. gds-lens-engine.js gets the patched set_layer_visible wasm embedded
+//      (source-filtered visibility via the datatype high bits), from
+//      vendor/gds-lens/gds-lens-engine.inline.patched.wasm.
+// The VS Code host substitution and compare.html copy below are unchanged.
 
-import { cp, copyFile, access, rm } from "node:fs/promises";
+import { cp, copyFile, access, rm, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
+import { buildViewerBundle } from "./build-viewer-bundle.mjs";
+import { embedWasm } from "./inline-wasm-embed.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const require = createRequire(import.meta.url);
@@ -35,6 +46,15 @@ try {
 await rm(to, { recursive: true, force: true });
 await cp(from, to, { recursive: true });
 
+// Rebuild the viewer element bundle from the vendored compare-patched source.
+await buildViewerBundle(join(to, "gds-lens.js"));
+
+// Replace the engine's embedded wasm with the source-filter patched build.
+const enginePath = join(to, "gds-lens-engine.js");
+const engineSource = await readFile(enginePath);
+const patchedWasm = await readFile(join(root, "vendor/gds-lens/gds-lens-engine.inline.patched.wasm"));
+await writeFile(enginePath, embedWasm(engineSource, patchedWasm));
+
 // The library ships a host.js implementing its ViewerHost interface for a
 // plain web page: an <input type=file> for the pickers, localStorage for saved
 // views, prompt() for a name. None of that is right inside a webview, where
@@ -50,5 +70,6 @@ await copyFile(join(root, "src", "webview-host.js"), join(to, "gds-lens-host.js"
 // there is nothing here that needs its own copy of anything.
 await copyFile(join(root, "src", "compare.html"), join(to, "compare.html"));
 
-console.log(`dist/webview <- ${from} (gds-lens-host.js <- src/webview-host.js, ` +
+console.log(`dist/webview <- ${from} (patched viewer <- vendor/gds-lens/src, ` +
+    `patched engine wasm <- vendor/gds-lens, gds-lens-host.js <- src/webview-host.js, ` +
     `compare.html <- src/)`);
