@@ -174,6 +174,11 @@ const LANE_DASH = 2;
 const LANE_GAP = 3;
 /** Half the gap between the two lines of a double yellow, metres. */
 const DOUBLE_GAP = 0.1;
+/**
+ * How far short of its trimmed end a road's own paint stops (`lines`): a line carried on through a
+ * two-arm junction starts the same distance back, so it meets the road's paint with no gap.
+ */
+const LINE_END_GAP = 0.5;
 /** Where overtaking is not allowed: a bend tighter than this (radius, metres), or this near a junction. */
 const NO_PASSING_RADIUS = 220;
 const NO_PASSING_NEAR_END = 45;
@@ -1185,75 +1190,184 @@ export class RoadGeometry {
 
   /**
    * A road's lines carried on through a junction where it meets just one other road, more or less
-   * straight on (a country road widening into a main street, a bend): the centre line and the
-   * outermost white line each side, curving from the one road's to the other's over the
-   * junction's flat asphalt, so a road that widens or narrows there is marked all the way.
+   * straight on (a country road widening into a main street, a bend in one street): the centre line
+   * and the outermost solid white line each side, swept from the one road's line positions to the
+   * other's over the junction's flat asphalt. Each ribbon starts exactly where the road's own paint
+   * ends (the end of its trimmed centre line, in its own frame and width, not a straight chord), so
+   * a road that widens or bends there is marked all the way with no gap, overlap or kink. A line only
+   * one of the two roads paints tapers out over the junction instead of stopping dead at its edge.
    */
   private throughLines(to: Builder, junction: Junction): void {
     if (junction.arms.length !== 2) return;
     const [a, b] = junction.arms as [Arm, Arm];
-    // Within 60 degrees of straight on.
-    if (a.dx * b.dx + a.dz * b.dz > -0.5) return;
-    const ma = mouthOf(junction, a);
-    const mb = mouthOf(junction, b);
-    if (!ma || !mb) return;
-    const la = edgeLines(a);
-    const lb = edgeLines(b);
+    // The arms point out of the node, opposite each other on a through road. A positive dot means
+    // they leave the same way (a hairpin folded back on itself), not a bend to mark through.
+    const dot = a.dx * b.dx + a.dz * b.dz;
+    if (dot > 0.35) return;
+    const fa = this.mouthFrame(junction, a);
+    const fb = this.mouthFrame(junction, b);
+    if (!fa || !fb) return;
+    const sa = specsOf(a.section);
+    const sb = specsOf(b.section);
     const { node } = junction;
-    // Travelling from a's road into b's: right of travel on each, where each road's lines end
-    // (half a metre short of the junction's edge, see `lines`).
-    const from = (rho: number): [number, number] => [ma.x + ma.ox * 0.5 + ma.oz * rho, ma.z + ma.oz * 0.5 - ma.ox * rho];
-    const until = (rho: number): [number, number] => [mb.x + mb.ox * 0.5 - mb.oz * rho, mb.z + mb.oz * 0.5 + mb.ox * rho];
-    const pairs: [number, number, number, readonly [number, number, number]][] = [];
-    if (la.centre && lb.centre) for (const side of [-1, 1]) pairs.push([side * DOUBLE_GAP, side * DOUBLE_GAP, 0.11, PAINT_YELLOW]);
-    if (la.white > 0 && lb.white > 0) for (const side of [-1, 1]) pairs.push([side * la.white, side * lb.white, 0.12, PAINT_WHITE]);
-    for (const [ra, rb, width, colour] of pairs) {
-      const p = from(ra);
-      const q = until(rb);
-      const m = Math.hypot(q[0] - p[0], q[1] - p[1]);
-      // A cubic leaving a's road along it and joining b's along it.
-      const at = (t: number): [number, number] => {
-        const h0 = 2 * t ** 3 - 3 * t ** 2 + 1;
-        const h1 = t ** 3 - 2 * t ** 2 + t;
-        const h2 = -2 * t ** 3 + 3 * t ** 2;
-        const h3 = t ** 3 - t ** 2;
-        return [h0 * p[0] - h1 * m * ma.ox + h2 * q[0] + h3 * m * mb.ox, h0 * p[1] - h1 * m * ma.oz + h2 * q[1] + h3 * m * mb.oz];
-      };
-      const steps = Math.max(6, Math.ceil(m));
-      const line = Array.from({ length: steps + 1 }, (_, k) => at(k / steps));
-      const shade = [colour[0] * 0.9, colour[1] * 0.9, colour[2] * 0.9] as const;
-      let prev: [number, number, number][] | null = null;
-      line.forEach((pt, k) => {
-        const ahead = line[Math.min(k + 1, steps)]!;
-        const behind = line[Math.max(k - 1, 0)]!;
-        const dx = ahead[0] - behind[0];
-        const dz = ahead[1] - behind[1];
-        const d = Math.hypot(dx, dz) || 1;
-        const nx = (-dz / d) * (width / 2);
-        const nz = (dx / d) * (width / 2);
-        const edge = [
-          [pt[0] - nx, 0, pt[1] - nz],
-          [pt[0] + nx, 0, pt[1] + nz],
-        ] as [number, number, number][];
-        for (const e of edge) e[1] = this.surfaceY(e[0], e[2], node.y) + PAINT_LIFT;
-        if (prev)
-          to.quad(
-            prev[0]!,
-            prev[1]!,
-            edge[1]!,
-            edge[0]!,
-            [
-              [0, 0],
-              [0, 0],
-              [0, 0],
-              [0, 0],
-            ],
-            [0, 1, 0],
-            shade,
-          );
-        prev = edge;
-      });
+    // Centre lines: the two roads' middle must agree for a line to run through. With a median the
+    // yellow lines stand either side of an island that itself opens at the junction: nothing to carry.
+    if (sa.centre && sb.centre && sa.inner === 0 && sb.inner === 0) {
+      // Double yellow where either road paints it (near a junction every centre line reads solid):
+      // the two lines a lane apart either side of the middle, the dashed stretch ending behind them.
+      const paired = sa.centre.double || sb.centre.double;
+      if (paired)
+        for (const side of [-1, 1])
+          this.throughRibbon(to, node, a, b, fa, fb, { offset: side * DOUBLE_GAP, width: sa.centre!.width }, { offset: side * DOUBLE_GAP, width: sb.centre!.width }, PAINT_YELLOW);
+      else this.throughRibbon(to, node, a, b, fa, fb, { offset: 0, width: sa.centre!.width }, { offset: 0, width: sb.centre!.width }, PAINT_YELLOW);
     }
+    // The outermost solid white line each side of the way out (white[0] the frame's left, white[1]
+    // its right), where at least one of the roads has it; a line only one paints tapers to nothing.
+    for (const side of [-1, 1]) {
+      const ea = sa.white[side === 1 ? 0 : 1];
+      const eb = sb.white[side === 1 ? 0 : 1];
+      if (!ea && !eb) continue;
+      this.throughRibbon(
+        to,
+        node,
+        a,
+        b,
+        fa,
+        fb,
+        ea ? { offset: ea.across, width: ea.width } : { offset: sb.white[side === 1 ? 0 : 1]!.across, width: 0 },
+        eb ? { offset: eb.across, width: eb.width } : { offset: sa.white[side === 1 ? 0 : 1]!.across, width: 0 },
+        PAINT_WHITE,
+      );
+    }
+  }
+
+  /**
+   * One ribbon of paint across a junction, from a line's end on arm a's road to the matching one on
+   * arm b's. Its centre follows a cubic Hermite curve leaving and arriving along the two roads'
+   * tangents (so it eases round a bend rather than cutting the corner), its width easing from the
+   * one line's to the other's (a zero width tapers the line out). It begins and ends on the road's
+   * own centre line at the mouth, exactly where the road's paint stops: same frame, same lift, so the
+   * two meet edge to edge with no crack and no doubled sliver.
+   */
+  private throughRibbon(
+    to: Builder,
+    node: Junction["node"],
+    armA: Arm,
+    armB: Arm,
+    fa: MouthFrame,
+    fb: MouthFrame,
+    ea: { offset: number; width: number },
+    eb: { offset: number; width: number },
+    colour: readonly [number, number, number],
+  ): void {
+    // Where each road's line ends: its trimmed centre line at the mouth's distance, the line's offset
+    // across in that road's frame.
+    const p0 = fa.point(ea.offset);
+    const p1 = fb.point(eb.offset);
+    const m = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]);
+    if (m < 1e-6) return;
+    // Tangents along the road each way: out of the node on a, into it on b.
+    const t0: [number, number] = [fa.tx, fa.tz];
+    const t1: [number, number] = [-fb.tx, -fb.tz];
+    const at = (t: number): [number, number] => {
+      const h0 = 2 * t ** 3 - 3 * t ** 2 + 1;
+      const h1 = t ** 3 - 2 * t ** 2 + t;
+      const h2 = -2 * t ** 3 + 3 * t ** 2;
+      const h3 = t ** 3 - t ** 2;
+      return [h0 * p0[0] + h1 * m * t0[0] + h2 * p1[0] + h3 * m * t1[0], h0 * p0[1] + h1 * m * t0[1] + h2 * p1[1] + h3 * m * t1[1]];
+    };
+    // The width eases across, easing out at both ends; a line one road lacks tapers to nothing.
+    const widthAt = (t: number): number => ea.width + (eb.width - ea.width) * t * t * (3 - 2 * t);
+    const steps = Math.max(6, Math.ceil(m));
+    const shade = [colour[0] * 0.9, colour[1] * 0.9, colour[2] * 0.9] as const;
+    // A ring over the junction's flat asphalt at a point of the centre curve.
+    const flatRing = (t: number): [number, number, number][] => {
+      const pt = at(t);
+      const ahead = at(Math.min(1, t + 1 / steps));
+      const behind = at(Math.max(0, t - 1 / steps));
+      const dx = ahead[0] - behind[0];
+      const dz = ahead[1] - behind[1];
+      const d = Math.hypot(dx, dz) || 1;
+      const half = widthAt(t) / 2;
+      const nx = (-dz / d) * half;
+      const nz = (dx / d) * half;
+      const y = this.surfaceY(pt[0], pt[1], node.y) + PAINT_LIFT;
+      return [
+        [pt[0] - nx, y, pt[1] - nz],
+        [pt[0] + nx, y, pt[1] + nz],
+      ];
+    };
+    // An end ring on the road's own mesh where its paint stops. The frame's offsets are across the
+    // way out (positive left); `paintPoint` takes the road's own across (positive right of travel),
+    // which points the other way at the road's start end.
+    const seamRing = (frame: MouthFrame, arm: Arm, centre: number, width: number): [number, number, number][] | null => {
+      if (!frame.seam) return null;
+      const { a, b, f } = frame.seam;
+      const roadAcross = arm.end === 0 ? -centre : centre;
+      const lo = this.paintPoint(a, b, f, roadAcross - width / 2);
+      const hi = this.paintPoint(a, b, f, roadAcross + width / 2);
+      // Keep the ring [left, right] in the frame's across as flatRing returns.
+      return arm.end === 0 ? [hi, lo] : [lo, hi];
+    };
+    // Start and end rings: the road's own vertices at the seam where they are known, else the curve's.
+    const first = seamRing(fa, armA, ea.offset, ea.width) ?? flatRing(0);
+    const last = seamRing(fb, armB, eb.offset, eb.width) ?? flatRing(1);
+    let prev = first;
+    for (let k = 1; k <= steps; k++) {
+      const t = k / steps;
+      const edge = k === steps ? last : flatRing(t);
+      const half = widthAt(t) / 2;
+      if (half > 1e-6)
+        to.quad(
+          prev[0]!,
+          prev[1]!,
+          edge[1]!,
+          edge[0]!,
+          [
+            [0, 0],
+            [0, 0],
+            [0, 0],
+            [0, 0],
+          ],
+          [0, 1, 0],
+          shade,
+        );
+      prev = edge;
+    }
+  }
+
+  /**
+   * Where an arm's road meets the junction and which way it runs there: the end of its trimmed
+   * centre line (the same point and frame its ribbon and paint end in), so a line carried through
+   * starts on the road's own geometry rather than on a straight chord across the mouth.
+   */
+  private mouthFrame(junction: Junction, arm: Arm): MouthFrame | null {
+    const layout = this.layout ?? this.network();
+    const laid = layout.roads[arm.road];
+    const fallback = mouthOf(junction, arm);
+    if (!laid || !fallback) return fallback;
+    const samples = trimmedSamples(laid);
+    if (samples.length < 2) return fallback;
+    const end = arm.end === 0 ? samples[0]! : samples[samples.length - 1]!;
+    // The road's own paint stops half a metre short of its trimmed end (`lines`), so the carried
+    // ribbon starts there too: the two meet with no gap and no doubled sliver. Back along the road
+    // from its end (toward its start for end 1, toward its end for end 0).
+    const sBack = arm.end === 1 ? end.s - LINE_END_GAP : end.s + LINE_END_GAP;
+    const s = Math.max(samples[0]!.s, Math.min(samples[samples.length - 1]!.s, sBack));
+    const p = sampleAt(samples, s);
+    // Out of the node along the road: the road's direction at the end, reversed when it is its start.
+    const tx = arm.end === 0 ? -p.dx : p.dx;
+    const tz = arm.end === 0 ? -p.dz : p.dz;
+    // A point at signed offset `o` across the road (positive to the left of the way out of the node).
+    const point = (o: number): [number, number] => [p.x - tz * o, p.z + tx * o];
+    // The two samples the seam lies between, and how far, exactly as `strip` finds them for the
+    // road's own paint: its end ring and the carried ribbon's start ring then share both vertices.
+    let i = 0;
+    while (i < samples.length - 2 && samples[i + 1]!.s < s) i++;
+    const a = samples[i]!;
+    const b = samples[Math.min(i + 1, samples.length - 1)]!;
+    const f = b.s > a.s ? Math.min(1, Math.max(0, (s - a.s) / (b.s - a.s))) : 0;
+    return { x: p.x, z: p.z, tx, tz, point, seam: { a, b, f } };
   }
 
   /**
@@ -2206,10 +2320,28 @@ export class RoadGeometry {
 const mouths = junctionMouths;
 
 /**
- * Where a junction's arm meets its asphalt: the middle of its mouth, and the unit direction out
+ * Where a junction's arm meets its asphalt and which way its road runs there: the middle of the
+ * mouth, the unit direction out along the road, and a point at a signed offset across it (positive
+ * to the left of the way out). When the laid road's samples are known, `seam` builds the exact
+ * paint vertices its own line ends in (same blending and lift as `strip`), so a carried ribbon's
+ * end ring matches them vertex for vertex.
+ */
+interface MouthFrame {
+  x: number;
+  z: number;
+  tx: number;
+  tz: number;
+  point: (offset: number) => [number, number];
+  /** The two samples straddling the line-end seam and the blend factor between them, or null. */
+  seam: { a: RoadSample; b: RoadSample; f: number } | null;
+}
+
+/**
+ * Where a junction's arm meets its asphalt, from the mouth's straight edge alone (the fallback when
+ * the laid road's own samples are not to hand): the middle of its mouth and the unit direction out
  * along the road from there (square to the mouth).
  */
-function mouthOf(junction: Junction, arm: Arm): { x: number; z: number; ox: number; oz: number } | null {
+function mouthOf(junction: Junction, arm: Arm): MouthFrame | null {
   const { node, outline } = junction;
   const mouth = mouths(junction);
   for (let i = 0; i < outline.length; i++) {
@@ -2221,23 +2353,44 @@ function mouthOf(junction: Junction, arm: Arm): { x: number; z: number; ox: numb
     const z = (a[1] + b[1]) / 2;
     const md = Math.hypot(x - node.x, z - node.z) || 1;
     if (Math.abs(len - arm.half * 2) > 0.6 || ((x - node.x) * arm.dx + (z - node.z) * arm.dz) / md < 0.9) continue;
-    let ox = (b[1] - a[1]) / len;
-    let oz = -(b[0] - a[0]) / len;
-    if (ox * arm.dx + oz * arm.dz < 0) {
-      ox = -ox;
-      oz = -oz;
+    let tx = (b[1] - a[1]) / len;
+    let tz = -(b[0] - a[0]) / len;
+    if (tx * arm.dx + tz * arm.dz < 0) {
+      tx = -tx;
+      tz = -tz;
     }
-    return { x, z, ox, oz };
+    return { x, z, tx, tz, point: (o: number) => [x - tz * o, z + tx * o], seam: null };
   }
   return null;
 }
 
-/** An arm's road's centre line (if it has one) and its outermost solid white line's offset (0: none). */
-function edgeLines(arm: Arm): { centre: boolean; white: number } {
-  const set = linesOf(arm.section);
-  let white = 0;
-  for (const line of set) if (!line.yellow && !line.dashed) white = Math.max(white, Math.abs(line.across));
-  return { centre: arm.section.centre !== "none", white };
+/** A line of paint carried through a junction: its signed offset across the arm and its width. */
+interface ThroughLine {
+  across: number;
+  width: number;
+}
+
+/** The lines of an arm's road worth carrying through a two-arm junction: its centre line and, per side of travel (left then right), its outermost solid white line (null: none). */
+function specsOf(section: ResolvedSection): {
+  centre: { width: number; double: boolean } | null;
+  inner: number;
+  white: [ThroughLine | null, ThroughLine | null];
+} {
+  const set = linesOf(section);
+  let centre: { width: number; double: boolean } | null = null;
+  if (section.centre !== "none") {
+    const yellow = set.find((l) => l.yellow && l.centre);
+    // A solid centre line is painted double; a single solid or dashed one is one stripe.
+    centre = { width: yellow?.width ?? section.centreWidth, double: section.centre === "double" };
+  }
+  const white: [ThroughLine | null, ThroughLine | null] = [null, null];
+  for (const line of set) {
+    if (line.yellow || line.dashed) continue;
+    const side = line.across >= 0 ? 0 : 1;
+    const held = white[side];
+    if (!held || Math.abs(line.across) > Math.abs(held.across)) white[side] = { across: line.across, width: line.width };
+  }
+  return { centre, inner: section.inner, white };
 }
 
 /** The part of a convex polygon where `side` is not negative (Sutherland-Hodgman, one plane). */
