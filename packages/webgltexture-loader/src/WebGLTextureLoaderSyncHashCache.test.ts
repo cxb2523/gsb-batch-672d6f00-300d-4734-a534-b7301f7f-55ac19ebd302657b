@@ -50,3 +50,57 @@ test("dispose deletes every cached texture", () => {
   loader.dispose();
   expect(deleted).toEqual([a.texture, b.texture]);
 });
+
+test("dispose is idempotent and never double-deletes textures", () => {
+  const deleted: WebGLTexture[] = [];
+  const loader = new CountingLoader(mockGL(deleted));
+  const a = loader.get(1);
+  loader.dispose();
+  loader.dispose();
+  expect(deleted).toEqual([a.texture]);
+});
+
+test("get after dispose fails clearly instead of returning a deleted texture", () => {
+  const loader = new CountingLoader(mockGL());
+  loader.get(1);
+  loader.dispose();
+  expect(() => loader.get(1)).toThrow(/dispose/);
+  expect(loader.getNoCacheCalls).toBe(1);
+});
+
+test("load after dispose rejects clearly and starts no work", async () => {
+  const loader = new CountingLoader(mockGL());
+  loader.dispose();
+  await expect(loader.load(1)).rejects.toThrow(/dispose/);
+  expect(loader.getNoCacheCalls).toBe(0);
+});
+
+test("get/dispose rounds keep no growing state and delete every created texture", () => {
+  const deleted: WebGLTexture[] = [];
+  let created = 0;
+  class RoundLoader extends WebGLTextureLoaderSyncHashCache<number> {
+    override canLoad(input: unknown) {
+      return typeof input === "number";
+    }
+    override inputHash(input: number) {
+      return input;
+    }
+    override getNoCache(input: number) {
+      created++;
+      return {
+        texture: { id: `${input}#${created}` } as unknown as WebGLTexture,
+        width: 1,
+        height: 1,
+      };
+    }
+  }
+  for (let round = 0; round < 5; round++) {
+    const loader = new RoundLoader(mockGL(deleted));
+    loader.get(1);
+    loader.load(2);
+    loader.dispose();
+    expect(loader.results.size).toBe(0);
+    expect(loader.promises.size).toBe(0);
+  }
+  expect(deleted.length).toBe(created);
+});

@@ -15,13 +15,14 @@ export default class WebGLTextureLoaderSyncHashCache<T> extends WebGLTextureLoad
   _disposed = false;
 
   override dispose(): void {
+    if (this._disposed) return;
+    this._disposed = true;
     const { results, promises } = this;
     results.forEach((r) => {
       this.disposeTexture(r.texture);
     });
     results.clear();
     promises.clear();
-    this._disposed = true;
   }
 
   disposeTexture(texture: WebGLTexture): void {
@@ -29,6 +30,9 @@ export default class WebGLTextureLoaderSyncHashCache<T> extends WebGLTextureLoad
   }
 
   override get(input: T): TextureAndSize {
+    if (this._disposed) {
+      throw new Error("WebGLTextureLoaderSyncHashCache: get() called after dispose()");
+    }
     const hash = this.inputHash(input);
     const result = this.results.get(hash);
     if (result) return result;
@@ -38,6 +42,11 @@ export default class WebGLTextureLoaderSyncHashCache<T> extends WebGLTextureLoad
   }
 
   override load(input: T): Promise<TextureAndSize> {
+    if (this._disposed) {
+      return Promise.reject(
+        new Error("WebGLTextureLoaderSyncHashCache: load() called after dispose()"),
+      );
+    }
     const hash = this.inputHash(input);
     const existing = this.promises.get(hash);
     if (existing) return existing;

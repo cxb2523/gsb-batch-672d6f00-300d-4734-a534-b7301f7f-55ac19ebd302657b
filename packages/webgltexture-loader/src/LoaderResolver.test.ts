@@ -86,3 +86,24 @@ test("dispose() cascades to every loader", () => {
   resolver.dispose();
   expect(calls.toSorted()).toEqual(["A", "B"]);
 });
+
+test("dispose() cascades exactly once per loader even when called twice", () => {
+  const calls: string[] = [];
+  class TrackingA extends WebGLTextureLoaderSyncHashCache<number> {
+    override dispose() {
+      calls.push("A");
+    }
+  }
+  class TrackingB extends WebGLTextureLoaderSyncHashCache<number> {
+    override dispose() {
+      calls.push("B");
+    }
+  }
+  const registry = new LoadersRegistry();
+  registry.add(TrackingA);
+  registry.add(TrackingB);
+  const resolver = new LoaderResolver(mockGL(), registry);
+  resolver.dispose();
+  resolver.dispose();
+  expect(calls.toSorted()).toEqual(["A", "B"]);
+});
