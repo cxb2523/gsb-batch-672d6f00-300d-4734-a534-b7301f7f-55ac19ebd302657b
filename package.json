@@ -1,0 +1,120 @@
+{
+  "name": "node-gd",
+  "version": "5.1.2",
+  "description": "GD graphics library (libgd) C++ bindings for Node.js",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "type": "module",
+  "directories": {
+    "test": "test",
+    "doc": "docs"
+  },
+  "files": [
+    "lib",
+    "src",
+    "binding.gyp",
+    "util.sh",
+    "util-win.mjs",
+    "CONTRIBUTORS.md",
+    "index.d.ts",
+    "test/*.test.js",
+    "test/fixtures/*",
+    "prebuilds"
+  ],
+  "engines": {
+    "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
+  },
+  "binary": {
+    "napi_versions": [
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+    ]
+  },
+  "homepage": "https://github.com/y-a-v-a/node-gd",
+  "bugs": "https://github.com/y-a-v-a/node-gd/issues",
+  "scripts": {
+    "clean": "rm -rf test/output/* build/ prebuilds/",
+    "rebuild": "node-gyp rebuild -j max",
+    "pretest": "node-gyp build -j max",
+    "test": "mocha --reporter spec --bail --ui bdd --colors --file ./test/main.test.mjs",
+    "install": "node lib/install-check.js || node-gyp rebuild -j max",
+    "prebuild": "prebuildify --napi --strip",
+    "prebuild-all": "prebuildify --napi --strip --arch x64 --arch arm64",
+    "prebuild-upload": "prebuildify --napi --strip --upload-all",
+    "update-contributors": "git shortlog -sen | sed 's/^  /*/' > CONTRIBUTORS.md",
+    "docker-build": "docker build --progress=plain -t yava:node-gd .",
+    "docker-run": "docker run -it -v $PWD:/usr/src yava:node-gd"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/y-a-v-a/node-gd.git"
+  },
+  "keywords": [
+    "libgd",
+    "libgd2",
+    "gd",
+    "image",
+    "png",
+    "jpg",
+    "jpeg",
+    "gif",
+    "graphics",
+    "library"
+  ],
+  "author": "Taegon Kim <gonom9@gmail.com>",
+  "license": "MIT",
+  "contributors": [
+    {
+      "name": "Dudochkin Victor",
+      "email": "blacksmith@gogoo.ru"
+    },
+    {
+      "name": "Andris Reinman",
+      "email": "andris@node.ee"
+    },
+    {
+      "name": "Peter Magnusson"
+    },
+    {
+      "name": "Damian Senn",
+      "email": "damian.senn@adfinis-sygroup.ch"
+    },
+    {
+      "name": "Farrin Reid"
+    },
+    {
+      "name": "Josh (zer0x304)"
+    },
+    {
+      "name": "Mike Smullin",
+      "email": "mike@smullindesign.com"
+    },
+    {
+      "name": "Vincent Bruijn (y_a_v_a)",
+      "email": "vebruijn@gmail.com"
+    }
+  ],
+  "gypfile": true,
+  "readmeFilename": "README.md",
+  "devDependencies": {
+    "chai": "^5.2.1",
+    "mocha": "^12.0.3",
+    "node-gyp": "^13.1.0",
+    "prebuildify": "^6.0.0"
+  },
+  "dependencies": {
+    "node-addon-api": "^8.4.0",
+    "node-gyp-build": "^4.8.0"
+  },
+  "overrides": {
+    "mocha": {
+      "glob": "^14.0.4",
+      "minimatch": "^11.0.5"
+    }
+  }
+}

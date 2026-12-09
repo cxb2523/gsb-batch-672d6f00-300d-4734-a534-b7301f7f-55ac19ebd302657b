@@ -1,0 +1,17 @@
+node_modules
+build
+prebuilds
+.DS_Store
+test/fixtures/.DS_Store
+DS_Store
+test/dev/*
+.cache
+.npm
+.node_repl_history
+.bash_history
+.python_history
+.vscode
+
+# Prebuild artifacts
+*.tar.gz
+*.tgz

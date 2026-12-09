@@ -1,0 +1,998 @@
+/**
+ * Copyright (c) 2020, Vincent Bruijn <vebruijn@gmail.com>
+ *
+ * Permission to use, copy, modify, and/or distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ */
+#include <gd.h>
+#include <napi.h>
+#include "node_gd.h"
+
+/**
+ * @see https://github.com/nodejs/node-addon-api
+ */
+using namespace Napi;
+
+/**
+ * CreateFromWorker only to be inherited from
+ *
+ * This worker class contains recurring code. The CreateFromJpegWorker and others
+ * are decendants of this class. Returns a Promise.
+ */
+class CreateFromWorker : public AsyncWorker
+{
+public:
+  CreateFromWorker(napi_env env, const char *resource_name)
+      : AsyncWorker(env, resource_name), _deferred(Promise::Deferred::New(env))
+  {
+  }
+
+protected:
+  virtual void OnOK() override
+  {
+    // create new instance of Gd::Image with resulting image
+    Napi::Value argv = Napi::External<gdImagePtr>::New(Env(), &image);
+    Napi::Object instance = Gd::Image::constructor.New({argv});
+
+    // resolve Promise with instance of Gd::Image
+    _deferred.Resolve(instance);
+  }
+
+  virtual void OnError(const Napi::Error &e) override
+  {
+    _deferred.Reject(e.Value());
+  }
+
+  gdImagePtr image;
+
+  Promise::Deferred _deferred;
+
+  std::string path;
+};
+
+/**
+ * CreateFromJpegWorker for Jpeg files
+ */
+class CreateFromJpegWorker : public CreateFromWorker
+{
+public:
+  static Value DoWork(const CallbackInfo &info)
+  {
+    REQ_STR_ARG(0, path, "Argument should be a path to the JPEG file to load.");
+
+    CreateFromJpegWorker *worker = new CreateFromJpegWorker(info.Env(),
+                                                            "CreateFromJpegWorkerResource");
+
+    worker->path = path;
+    worker->Queue();
+    return worker->_deferred.Promise();
+  }
+
+protected:
+  void Execute() override
+  {
+    // execute the task
+    FILE *in;
+    in = fopen(path.c_str(), "rb");
+    if (in == nullptr)
+    {
+      return SetError("Cannot open JPEG file");
+    }
+    image = gdImageCreateFromJpeg(in);
+    if (!image)
+    {
+      fclose(in);
+      return SetError("Cannot read JPEG file");
+    }
+    fclose(in);
+  }
+
+private:
+  CreateFromJpegWorker(napi_env env, const char *resource_name)
+      : CreateFromWorker(env, resource_name)
+  {
+  }
+};
+
+// PNG
+class CreateFromPngWorker : public CreateFromWorker
+{
+public:
+  static Value DoWork(const CallbackInfo &info)
+  {
+    REQ_STR_ARG(0, path, "Argument should be a path to the PNG file to load.");
+
+    CreateFromPngWorker *worker = new CreateFromPngWorker(info.Env(),
+                                                          "CreateFromPngWorkerResource");
+
+    worker->path = path;
+    worker->Queue();
+    return worker->_deferred.Promise();
+  }
+
+protected:
+  void Execute() override
+  {
+    // execute the async task
+    FILE *in;
+    in = fopen(path.c_str(), "rb");
+    if (in == nullptr)
+    {
+      return SetError("Cannot open PNG file");
+    }
+    image = gdImageCreateFromPng(in);
+    if (!image)
+    {
+      fclose(in);
+      return SetError("Cannot read PNG file");
+    }
+    fclose(in);
+  }
+
+private:
+  CreateFromPngWorker(napi_env env, const char *resource_name)
+      : CreateFromWorker(env, resource_name)
+  {
+  }
+};
+
+// GIF
+class CreateFromGifWorker : public CreateFromWorker
+{
+public:
+  static Value DoWork(const CallbackInfo &info)
+  {
+    REQ_STR_ARG(0, path, "Argument should be a path to the Gif file to load.");
+
+    CreateFromGifWorker *worker = new CreateFromGifWorker(info.Env(),
+                                                          "CreateFromGifWorkerResource");
+
+    worker->path = path;
+    worker->Queue();
+    return worker->_deferred.Promise();
+  }
+
+protected:
+  void Execute() override
+  {
+    // execute the async task
+    FILE *in;
+    in = fopen(path.c_str(), "rb");
+    if (in == nullptr)
+    {
+      return SetError("Cannot open GIF file");
+    }
+    image = gdImageCreateFromGif(in);
+    if (!image)
+    {
+      fclose(in);
+      return SetError("Cannot read GIF file");
+    }
+    fclose(in);
+  }
+
+private:
+  CreateFromGifWorker(napi_env env, const char *resource_name)
+      : CreateFromWorker(env, resource_name)
+  {
+  }
+};
+
+// WBMP
+class CreateFromWBMPWorker : public CreateFromWorker
+{
+public:
+  static Value DoWork(const CallbackInfo &info)
+  {
+    REQ_STR_ARG(0, path, "Argument should be a path to the WBMP file to load.");
+
+    CreateFromWBMPWorker *worker = new CreateFromWBMPWorker(info.Env(),
+                                                            "CreateFromWBMPWorkerResource");
+
+    worker->path = path;
+    worker->Queue();
+    return worker->_deferred.Promise();
+  }
+
+protected:
+  void Execute() override
+  {
+    // execute the async task
+    FILE *in;
+    in = fopen(path.c_str(), "rb");
+    if (in == nullptr)
+    {
+      return SetError("Cannot open WBMP file");
+    }
+    image = gdImageCreateFromWBMP(in);
+    if (!image)
+    {
+      fclose(in);
+      return SetError("Cannot read WBMP file");
+    }
+    fclose(in);
+  }
+
+private:
+  CreateFromWBMPWorker(napi_env env, const char *resource_name)
+      : CreateFromWorker(env, resource_name)
+  {
+  }
+};
+
+// Webp
+class CreateFromWebpWorker : public CreateFromWorker
+{
+public:
+  static Value DoWork(const CallbackInfo &info)
+  {
+    REQ_STR_ARG(0, path, "Argument should be a path to the Webp file to load.");
+
+    CreateFromWebpWorker *worker = new CreateFromWebpWorker(info.Env(),
+                                                            "CreateFromWebpWorkerResource");
+
+    worker->path = path;
+    worker->Queue();
+    return worker->_deferred.Promise();
+  }
+
+protected:
+  void Execute() override
+  {
+    // execute the async task
+    FILE *in;
+    in = fopen(path.c_str(), "rb");
+    if (in == nullptr)
+    {
+      return SetError("Cannot open WEBP file");
+    }
+    image = gdImageCreateFromWebp(in);
+    if (!image)
+    {
+      fclose(in);
+      return SetError("Cannot read WEBP file");
+    }
+    fclose(in);
+  }
+
+private:
+  CreateFromWebpWorker(napi_env env, const char *resource_name)
+      : CreateFromWorker(env, resource_name)
+  {
+  }
+};
+
+// Bmp
+class CreateFromBmpWorker : public CreateFromWorker
+{
+public:
+  static Value DoWork(const CallbackInfo &info)
+  {
+    REQ_STR_ARG(0, path, "Argument should be a path to the Bmp file to load.");
+
+    CreateFromBmpWorker *worker = new CreateFromBmpWorker(info.Env(),
+                                                          "CreateFromBmpWorkerResource");
+
+    worker->path = path;
+    worker->Queue();
+    return worker->_deferred.Promise();
+  }
+
+protected:
+  void Execute() override
+  {
+    // execute the async task
+    FILE *in;
+    in = fopen(path.c_str(), "rb");
+    if (in == nullptr)
+    {
+      return SetError("Cannot open BMP file");
+    }
+    image = gdImageCreateFromBmp(in);
+    if (!image)
+    {
+      fclose(in);
+      return SetError("Cannot read BMP file");
+    }
+    fclose(in);
+  }
+
+private:
+  CreateFromBmpWorker(napi_env env, const char *resource_name)
+      : CreateFromWorker(env, resource_name)
+  {
+  }
+};
+
+// Tiff
+class CreateFromTiffWorker : public CreateFromWorker
+{
+public:
+  static Value DoWork(const CallbackInfo &info)
+  {
+    REQ_STR_ARG(0, path, "Argument should be a path to the TIFF file to load.");
+
+    CreateFromTiffWorker *worker = new CreateFromTiffWorker(info.Env(),
+                                                            "CreateFromTiffWorkerResource");
+
+    worker->path = path;
+    worker->Queue();
+    return worker->_deferred.Promise();
+  }
+
+protected:
+  void Execute() override
+  {
+    // execute the async task
+    FILE *in;
+    in = fopen(path.c_str(), "rb");
+    if (in == nullptr)
+    {
+      return SetError("Cannot open TIFF file");
+    }
+    image = gdImageCreateFromTiff(in);
+    if (!image)
+    {
+      fclose(in);
+      return SetError("Cannot read TIFF file");
+    }
+    fclose(in);
+  }
+
+private:
+  CreateFromTiffWorker(napi_env env, const char *resource_name)
+      : CreateFromWorker(env, resource_name)
+  {
+  }
+};
+
+// Avif
+#if HAS_LIBAVIF
+class CreateFromAvifWorker : public CreateFromWorker
+{
+public:
+  static Value DoWork(const CallbackInfo &info)
+  {
+    REQ_STR_ARG(0, path, "Argument should be a path to the AVIF file to load.");
+
+    CreateFromAvifWorker *worker = new CreateFromAvifWorker(info.Env(),
+                                                            "CreateFromAvifWorkerResource");
+
+    worker->path = path;
+    worker->Queue();
+    return worker->_deferred.Promise();
+  }
+
+protected:
+  void Execute() override
+  {
+    // execute the async task
+    FILE *in;
+    in = fopen(path.c_str(), "rb");
+    if (in == nullptr)
+    {
+      return SetError("Cannot open AVIF file");
+    }
+    image = gdImageCreateFromAvif(in);
+    if (!image)
+    {
+      fclose(in);
+      return SetError("Cannot read AVIF file");
+    }
+    fclose(in);
+  }
+
+private:
+  CreateFromAvifWorker(napi_env env, const char *resource_name)
+      : CreateFromWorker(env, resource_name)
+  {
+  }
+};
+#endif
+
+#if HAS_LIBHEIF
+// Heif
+class CreateFromHeifWorker : public CreateFromWorker
+{
+public:
+  static Value DoWork(const CallbackInfo &info)
+  {
+    REQ_STR_ARG(0, path, "Argument should be a path to the HEIF file to load.");
+
+    CreateFromHeifWorker *worker = new CreateFromHeifWorker(info.Env(),
+                                                            "CreateFromHeifWorkerResource");
+
+    worker->path = path;
+    worker->Queue();
+    return worker->_deferred.Promise();
+  }
+
+protected:
+  void Execute() override
+  {
+    // execute the async task
+    FILE *in;
+    in = fopen(path.c_str(), "rb");
+    if (in == nullptr)
+    {
+      return SetError("Cannot open HEIF file");
+    }
+    image = gdImageCreateFromHeif(in);
+    if (!image)
+    {
+      fclose(in);
+      return SetError("Cannot read HEIF file");
+    }
+    fclose(in);
+  }
+
+private:
+  CreateFromHeifWorker(napi_env env, const char *resource_name)
+      : CreateFromWorker(env, resource_name)
+  {
+  }
+};
+#endif
+
+/**
+ * Async worker class to make the I/O from gdImageCreateFromFile async in JavaScript
+ * Returns a Promise
+ */
+class CreateFromFileWorker : public AsyncWorker
+{
+public:
+  static Value DoWork(const CallbackInfo &info)
+  {
+    REQ_STR_ARG(0, path, "Argument should be a path to the image file to load.");
+
+    CreateFromFileWorker *worker = new CreateFromFileWorker(info.Env(),
+                                                            "CreateFromFileWorkerResource");
+
+    worker->path = path;
+    worker->Queue();
+    return worker->_deferred.Promise();
+  }
+
+protected:
+  void Execute() override
+  {
+    // execute the async task
+    image = gdImageCreateFromFile(path.c_str());
+    if (!image)
+    {
+      return SetError("Cannot read image file");
+    }
+  }
+
+  virtual void OnOK() override
+  {
+    // create new instance of Gd::Image with resulting image
+    Napi::Value argv = Napi::External<gdImagePtr>::New(Env(), &image);
+    Napi::Object instance = Gd::Image::constructor.New({argv});
+
+    // resolve Promise with instance of Gd::Image
+    _deferred.Resolve(instance);
+  }
+
+  virtual void OnError(const Napi::Error &e) override
+  {
+    _deferred.Reject(e.Value());
+  }
+
+  gdImagePtr image;
+
+  Promise::Deferred _deferred;
+
+  std::string path;
+
+private:
+  CreateFromFileWorker(napi_env env, const char *resource_name)
+      : AsyncWorker(env, resource_name), _deferred(Promise::Deferred::New(env))
+  {
+  }
+};
+
+/**
+ * CreateWorker for async creation of images in memory
+ */
+class CreateWorker : public AsyncWorker
+{
+public:
+  CreateWorker(napi_env env, const char *resource_name, int width, int height, int trueColor)
+      : AsyncWorker(env, resource_name), _deferred(Promise::Deferred::New(env)),
+        _width(width), _height(height), _trueColor(trueColor)
+  {
+  }
+
+  Promise::Deferred _deferred;
+
+protected:
+  void Execute() override
+  {
+    if (_trueColor == 0)
+    {
+      image = gdImageCreate(_width, _height);
+    }
+    else
+    {
+      image = gdImageCreateTrueColor(_width, _height);
+    }
+    if (!image)
+    {
+      return SetError("Cannot create image");
+    }
+  }
+
+  virtual void OnOK() override
+  {
+    Napi::Value _argv = Napi::External<gdImagePtr>::New(Env(), &image);
+    Napi::Object instance = Gd::Image::constructor.New({_argv});
+
+    _deferred.Resolve(instance);
+  }
+
+  virtual void OnError(const Napi::Error &e) override
+  {
+    _deferred.Reject(e.Value());
+  }
+
+private:
+  gdImagePtr image;
+
+  int _width;
+
+  int _height;
+
+  int _trueColor;
+};
+
+/**
+ * Save workers
+ */
+class SaveWorker : public AsyncWorker
+{
+public:
+  SaveWorker(napi_env env, const char *resource_name)
+      : AsyncWorker(env, resource_name), _deferred(Promise::Deferred::New(env))
+  {
+  }
+
+  ~SaveWorker()
+  {
+    if (_gdImage != nullptr)
+    {
+      gdImageDestroy(_gdImage);
+    }
+  }
+
+protected:
+  // Issue #146: the worker thread only reads a copy owned by this worker, so
+  // drawing on or destroying the Image while the save runs is safe.
+  Value Start(const CallbackInfo &info, gdImagePtr gdImage)
+  {
+    _gdImage = CopyForSaving(gdImage);
+    if (_gdImage == nullptr)
+    {
+      delete this;
+      Napi::Error::New(info.Env(), "Unable to copy image for saving.").ThrowAsJavaScriptException();
+      return info.Env().Undefined();
+    }
+
+    Queue();
+    return _deferred.Promise();
+  }
+
+  virtual void OnOK() override
+  {
+    _deferred.Resolve(Napi::Boolean::New(Env(), true));
+  }
+
+  virtual void OnError(const Napi::Error &e) override
+  {
+    _deferred.Reject(e.Value());
+  }
+
+  gdImagePtr _gdImage{nullptr};
+
+  int quality;
+
+  int level;
+
+  int foreground;
+
+  Promise::Deferred _deferred;
+
+  std::string path;
+};
+
+/**
+ * FileWorker handling gdImageFile via the AsyncWorker
+ * Returns a Promise
+ */
+class FileWorker : public SaveWorker
+{
+public:
+  static Value DoWork(const CallbackInfo &info, gdImagePtr gdImage)
+  {
+    REQ_STR_ARG(0, path, "Argument should be a path to the image file to load.");
+
+    FileWorker *worker = new FileWorker(info.Env(), "FileWorkerResource");
+
+    worker->path = path;
+    return worker->Start(info, gdImage);
+  }
+
+protected:
+  void Execute() override
+  {
+    if (!gdImageFile(_gdImage, path.c_str()))
+    {
+      return SetError("Cannot save file");
+    }
+  }
+
+private:
+  FileWorker(napi_env env, const char *resource_name)
+      : SaveWorker(env, resource_name)
+  {
+  }
+};
+
+class SaveJpegWorker : public SaveWorker
+{
+public:
+  static Value DoWork(const CallbackInfo &info, gdImagePtr gdImage)
+  {
+    REQ_STR_ARG(0, path, "Argument should be a path and filename to the destination to save the JPEG.");
+    OPT_INT_ARG(1, quality, -1);
+
+    SaveJpegWorker *worker = new SaveJpegWorker(info.Env(),
+                                                "SaveJpegWorkerResource");
+
+    worker->path = path;
+    worker->quality = quality;
+    return worker->Start(info, gdImage);
+  }
+
+protected:
+  void Execute() override
+  {
+    FILE *out = fopen(path.c_str(), "wb");
+    if (out == nullptr)
+    {
+      return SetError("Cannot save JPEG file");
+    }
+    gdImageJpeg(_gdImage, out, quality);
+    fclose(out);
+  }
+
+private:
+  SaveJpegWorker(napi_env env, const char *resource_name)
+      : SaveWorker(env, resource_name)
+  {
+  }
+};
+
+class SaveGifWorker : public SaveWorker
+{
+public:
+  static Value DoWork(const CallbackInfo &info, gdImagePtr gdImage)
+  {
+    REQ_STR_ARG(0, path, "Argument should be a path and filename to the destination to save the Gif.");
+
+    SaveGifWorker *worker = new SaveGifWorker(info.Env(),
+                                              "SaveGifWorkerResource");
+
+    worker->path = path;
+    return worker->Start(info, gdImage);
+  }
+
+protected:
+  void Execute() override
+  {
+    FILE *out = fopen(path.c_str(), "wb");
+    if (out == nullptr)
+    {
+      return SetError("Cannot save GIF file");
+    }
+    gdImageGif(_gdImage, out);
+    fclose(out);
+  }
+
+private:
+  SaveGifWorker(napi_env env, const char *resource_name)
+      : SaveWorker(env, resource_name)
+  {
+  }
+};
+
+class SavePngWorker : public SaveWorker
+{
+public:
+  static Value DoWork(const CallbackInfo &info, gdImagePtr gdImage)
+  {
+    REQ_STR_ARG(0, path, "Argument should be a path and filename to the destination to save the PNG.");
+    OPT_INT_ARG(1, level, -1);
+
+    SavePngWorker *worker = new SavePngWorker(info.Env(),
+                                              "SavePngWorkerResource");
+
+    worker->path = path;
+    worker->level = level;
+    return worker->Start(info, gdImage);
+  }
+
+protected:
+  void Execute() override
+  {
+    FILE *out = fopen(path.c_str(), "wb");
+    if (out == nullptr)
+    {
+      return SetError("Cannot save PNG file");
+    }
+    gdImagePngEx(_gdImage, out, level);
+    fclose(out);
+  }
+
+private:
+  SavePngWorker(napi_env env, const char *resource_name)
+      : SaveWorker(env, resource_name)
+  {
+  }
+};
+
+class SaveWBMPWorker : public SaveWorker
+{
+public:
+  static Value DoWork(const CallbackInfo &info, gdImagePtr gdImage)
+  {
+    REQ_STR_ARG(0, path, "Argument should be a path and filename to the destination to save the WBMP.");
+    REQ_INT_ARG(1, foreground, "The index of the foreground color should be supplied.");
+
+    SaveWBMPWorker *worker = new SaveWBMPWorker(info.Env(),
+                                                "SaveWBMPWorkerResource");
+
+    worker->path = path;
+    worker->foreground = foreground;
+    return worker->Start(info, gdImage);
+  }
+
+protected:
+  void Execute() override
+  {
+    FILE *out = fopen(path.c_str(), "wb");
+    if (out == nullptr)
+    {
+      return SetError("Cannot save WBMP file");
+    }
+    gdImageWBMP(_gdImage, foreground, out);
+    fclose(out);
+  }
+
+private:
+  SaveWBMPWorker(napi_env env, const char *resource_name)
+      : SaveWorker(env, resource_name)
+  {
+  }
+};
+
+class SaveWebpWorker : public SaveWorker
+{
+public:
+  static Value DoWork(const CallbackInfo &info, gdImagePtr gdImage)
+  {
+    REQ_STR_ARG(0, path, "Argument should be a path and filename to the destination to save the Webp.");
+    OPT_INT_ARG(1, level, -1);
+
+    SaveWebpWorker *worker = new SaveWebpWorker(info.Env(),
+                                                "SaveWebpWorkerResource");
+
+    worker->path = path;
+    worker->level = level;
+    return worker->Start(info, gdImage);
+  }
+
+protected:
+  void Execute() override
+  {
+    FILE *out = fopen(path.c_str(), "wb");
+    if (out == nullptr)
+    {
+      return SetError("Cannot save WEBP file");
+    }
+    gdImageWebpEx(_gdImage, out, level);
+    fclose(out);
+  }
+
+private:
+  SaveWebpWorker(napi_env env, const char *resource_name)
+      : SaveWorker(env, resource_name)
+  {
+  }
+};
+
+class SaveBmpWorker : public SaveWorker
+{
+public:
+  static Value DoWork(const CallbackInfo &info, gdImagePtr gdImage)
+  {
+    REQ_ARGS(2, "destination file path and compression flag.");
+    REQ_STR_ARG(0, path, "Argument should be a path and filename to the destination to save the BMP.");
+    REQ_INT_ARG(1, compression, "BMP compression flag should be either 0 (no compression) or 1 (compression).");
+
+    SaveBmpWorker *worker = new SaveBmpWorker(info.Env(),
+                                              "SaveBmpWorkerResource");
+
+    worker->path = path;
+    worker->compression = compression;
+    return worker->Start(info, gdImage);
+  }
+
+protected:
+  void Execute() override
+  {
+    FILE *out = fopen(path.c_str(), "wb");
+    if (out == nullptr)
+    {
+      return SetError("Cannot save BMP file");
+    }
+    gdImageBmp(_gdImage, out, compression);
+    fclose(out);
+  }
+
+  int compression;
+
+private:
+  SaveBmpWorker(napi_env env, const char *resource_name)
+      : SaveWorker(env, resource_name)
+  {
+  }
+};
+
+class SaveTiffWorker : public SaveWorker
+{
+public:
+  static Value DoWork(const CallbackInfo &info, gdImagePtr gdImage)
+  {
+    REQ_STR_ARG(0, path, "Argument should be a path and filename to the destination to save the TIFF.");
+
+    SaveTiffWorker *worker = new SaveTiffWorker(info.Env(),
+                                                "SaveTiffWorkerResource");
+
+    worker->path = path;
+    return worker->Start(info, gdImage);
+  }
+
+protected:
+  void Execute() override
+  {
+    FILE *out = fopen(path.c_str(), "wb");
+    if (out == nullptr)
+    {
+      return SetError("Cannot save TIFF file");
+    }
+    gdImageTiff(_gdImage, out);
+    fclose(out);
+  }
+
+private:
+  SaveTiffWorker(napi_env env, const char *resource_name)
+      : SaveWorker(env, resource_name)
+  {
+  }
+};
+
+#if HAS_LIBHEIF
+class SaveHeifWorker : public SaveWorker
+{
+public:
+  static Value DoWork(const CallbackInfo &info, gdImagePtr gdImage)
+  {
+    REQ_STR_ARG(0, path, "Argument should be a path and filename to the destination to save the HEIF.");
+    OPT_INT_ARG(1, quality, -1);
+    OPT_INT_ARG(2, codec_param, 1);
+    OPT_STR_ARG(3, chroma_param, "444");
+
+    SaveHeifWorker *worker = new SaveHeifWorker(info.Env(),
+                                                "SaveHeifWorkerResource");
+
+    worker->path = path;
+    worker->quality = quality;
+    if (codec_param == 1)
+    {
+      worker->codec = GD_HEIF_CODEC_HEVC;
+    }
+    else if (codec_param == 4)
+    {
+      worker->codec = GD_HEIF_CODEC_AV1;
+    }
+    else
+    {
+      worker->codec = GD_HEIF_CODEC_UNKNOWN;
+    }
+    worker->chroma = chroma_param;
+    return worker->Start(info, gdImage);
+  }
+
+protected:
+  void Execute() override
+  {
+    FILE *out = fopen(path.c_str(), "wb");
+    if (out == nullptr)
+    {
+      return SetError("Cannot save HEIF file");
+    }
+    gdImageHeifEx(_gdImage, out, quality, codec, chroma.c_str());
+    fclose(out);
+  }
+
+  gdHeifCodec codec;
+
+  std::string chroma;
+
+private:
+  SaveHeifWorker(napi_env env, const char *resource_name)
+      : SaveWorker(env, resource_name)
+  {
+  }
+};
+#endif
+
+#if HAS_LIBAVIF
+class SaveAvifWorker : public SaveWorker
+{
+public:
+  static Value DoWork(const CallbackInfo &info, gdImagePtr gdImage)
+  {
+    REQ_STR_ARG(0, path, "Argument should be a path and filename to the destination to save the AVIF.");
+    OPT_INT_ARG(1, quality, -1);
+    OPT_INT_ARG(2, speed, -1);
+
+    SaveAvifWorker *worker = new SaveAvifWorker(info.Env(),
+                                                "SaveAvifWorkerResource");
+
+    worker->path = path;
+    worker->quality = quality;
+    worker->speed = speed;
+    return worker->Start(info, gdImage);
+  }
+
+protected:
+  void Execute() override
+  {
+    FILE *out = fopen(path.c_str(), "wb");
+    if (out == nullptr)
+    {
+      return SetError("Cannot save AVIF file");
+    }
+    
+    // Check if image is valid
+    if (_gdImage == nullptr)
+    {
+      fclose(out);
+      return SetError("Invalid image for AVIF conversion");
+    }
+    
+    // Try to save AVIF - this can fail if codec is not available
+    gdImageAvifEx(_gdImage, out, quality, speed);
+    fclose(out);
+  }
+
+  int speed;
+
+private:
+  SaveAvifWorker(napi_env env, const char *resource_name)
+      : SaveWorker(env, resource_name)
+  {
+  }
+};
+#endif
