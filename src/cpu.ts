@@ -10,6 +10,7 @@ import { TOP_WORDS } from './shader'
 export class CpuModel {
   private readonly topIndex = new Uint32Array(TOP_WORDS)
   private readonly topScore = new Float64Array(TOP_WORDS)
+  private destroyed = false
 
   constructor(private readonly weights: ModelWeights) {}
 
@@ -100,6 +101,8 @@ export class CpuModel {
 
   /** Score the word list for each unit, and return the best words of each unit */
   run(units: QueryUnit[]): ScoredWord[] {
+    if (this.destroyed)
+      throw new Error('The CPU model is destroyed')
     const scored: ScoredWord[] = []
     units.forEach((unit, index) => {
       const kept = this.select(this.encode(unit.words))
@@ -109,6 +112,12 @@ export class CpuModel {
     return scored
   }
 
-  /** The CPU model holds no resources. This exists so that both models have the same methods. */
-  destroy(): void {}
+  /**
+   * The CPU model holds no resources, so there is nothing to free.
+   * It still marks the model as destroyed, so that a call after `destroy`
+   * fails on both backends.
+   */
+  destroy(): void {
+    this.destroyed = true
+  }
 }

@@ -38,6 +38,7 @@ export class GpuModel {
   private readonly buffers: GPUBuffer[]
   private readonly passes: { pipeline: GPUComputePipeline, group: GPUBindGroup }[]
   private readonly input = new Uint32Array(INPUT_LAYOUT.length)
+  private destroyed = false
 
   constructor(private readonly device: GPUDevice, private readonly weights: ModelWeights) {
     const { dim, hidden, vocabulary } = weights
@@ -141,8 +142,11 @@ export class GpuModel {
   /**
    * Score the word list for each unit, and return the best words of each unit.
    * Only one call can run at a time, because the calls share buffers.
+   * A call after `destroy` fails at once: a destroyed buffer would never finish mapping.
    */
   async run(units: QueryUnit[]): Promise<ScoredWord[]> {
+    if (this.destroyed)
+      throw new Error('The GPU model is destroyed')
     this.writeInput(units)
     const words = this.weights.vocabulary.length
     const encoder = this.device.createCommandEncoder()
@@ -183,7 +187,11 @@ export class GpuModel {
     return scored
   }
 
+  /** Free every buffer of the model. The model cannot run after this. */
   destroy(): void {
+    if (this.destroyed)
+      return
+    this.destroyed = true
     for (const buffer of this.buffers)
       buffer.destroy()
   }

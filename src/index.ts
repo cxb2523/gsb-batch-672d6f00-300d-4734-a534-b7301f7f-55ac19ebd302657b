@@ -52,7 +52,10 @@ export interface Predictor {
   readonly vocabulary: readonly string[]
   /** Where this predictor runs the model */
   readonly backend: Backend
-  /** Free the GPU buffers, if there are any. The predictor cannot be used after this. */
+  /**
+   * Free the GPU buffers, and the device too if this predictor requested it.
+   * Waiting calls fail, and the predictor cannot be used after this.
+   */
   dispose: () => void
 }
 
@@ -86,6 +89,42 @@ async function resolveDevice({ device, backend = device ? 'webgpu' : 'cpu' }: Pr
   return device ?? requestDevice()
 }
 
+/** The error of a call that a newer query replaced before it could run */
+function supersededError(): DOMException {
+  return new DOMException('A newer query replaced this one', 'AbortError')
+}
+
+/** The error of a call on a predictor that is disposed */
+function disposedError(): Error {
+  return new Error('The predictor is disposed')
+}
+
+/**
+ * Wait for `promise`, but reject with the reason of `signal` as soon as it aborts.
+ * A caller whose query is cancelled hears about it at once, even while the call
+ * still waits for the queries before it.
+ */
+function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal)
+    return promise
+  if (signal.aborted)
+    return Promise.reject(signal.reason as unknown)
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => reject(signal.reason as unknown)
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      },
+    )
+  })
+}
+
 /**
  * Load the model.
  * This downloads the weight file. On WebGPU, it also compiles the shaders and uploads the weights.
@@ -98,19 +137,35 @@ export async function createPredictor(options: PredictorOptions = {}): Promise<P
   const model = device
     ? new GpuModel(device, weights)
     : new CpuModel(weights)
-  // Calls on the GPU share buffers, so each call waits for the one before it
+  // The predictor destroys the device on dispose only if it requested the device itself
+  const ownsDevice = device !== undefined && options.device === undefined
+  let disposed = false
+  // Calls share the model and its buffers, so each call waits for the one before it.
+  // A call that a newer query replaces never runs: only the last query produces a result,
+  // and the wait of a new query does not grow with the number of replaced queries.
   let queue: Promise<unknown> = Promise.resolve()
+  let calls = 0
 
   async function predict(query: string, { limit = 12, minScore = 0.3, signal }: PredictOptions = {}): Promise<Prediction[]> {
+    if (disposed)
+      throw disposedError()
+    signal?.throwIfAborted()
     const units = queryUnits(splitQuery(query))
-    const turn = queue.then(async () => {
+    const ticket = ++calls
+    if (units.length === 0)
+      return []
+    const turn = queue.then(() => {
+      if (disposed)
+        throw disposedError()
       signal?.throwIfAborted()
-      return units.length > 0
-        ? model.run(units)
-        : []
+      if (ticket !== calls)
+        throw supersededError()
+      return model.run(units)
     })
     queue = turn.catch(() => {})
-    const scored = await turn
+    const scored = await raceAbort(turn, signal)
+    if (disposed)
+      throw disposedError()
     signal?.throwIfAborted()
     return decodePredictions(units, scored, limit, minScore)
   }
@@ -121,7 +176,14 @@ export async function createPredictor(options: PredictorOptions = {}): Promise<P
     backend: device
       ? 'webgpu'
       : 'cpu',
-    dispose: () => model.destroy(),
+    dispose: () => {
+      if (disposed)
+        return
+      disposed = true
+      model.destroy()
+      if (ownsDevice)
+        device.destroy()
+    },
   }
 }
 
