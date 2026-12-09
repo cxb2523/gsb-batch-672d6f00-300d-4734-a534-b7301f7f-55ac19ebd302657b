@@ -421,7 +421,7 @@ import { mountChannelBar } from "./channels.js?v=20261205a";
 import { createHotspotSystem } from "./hotspots.js?v=20261207s";
 import { createTouchPan } from "./touch_pan.js?v=20261207r";
 import { VgmClusterAsset, VGM_VERTEX_PULL_WGSL, buildInstanceTRS } from "./vgm_cluster_engine.js?v=20261205a";
-import { createKtx2Loader } from "./ktx2_loader.js?v=20261208c";
+import { createKtx2Loader, Ktx2CanceledError } from "./ktx2_loader.js?v=20261210a";
 const TER_DIR = "../scenes/03-forest-house/terrain";
 const MANIFEST_URL = "../scenes/03-forest-house/botany_v2/quixel_rigged/manifest.json";
 const PROPS_URL = `${TER_DIR}/surface_props/props_manifest.json`;
@@ -9486,18 +9486,47 @@ function makeTex2D(device, bmp, withMips = true, closeBmp = true) {
   return t;
 }
 let _ktx2Mgr = null;
+// Last terminated loader retained only for automation/verification introspection
+// (its stats prove the pool drained); the live _ktx2Mgr is always null after teardown.
+let _ktx2MgrLast = null;
+// Set synchronously by teardownScene03(): once the scene is closing/switching,
+// no texture chain may start bitmap fallback (which would touch the destroyed
+// device) and every in-flight KTX2 wait must unwind silently.
+let _sceneTextureAborted = false;
+class SceneTextureAbort extends Error {
+  constructor(cause) { super("Scene texture loading aborted by teardown"); this.name = "SceneTextureAbort"; if (cause) this.cause = cause; }
+}
+function isKtxCanceled(e) {
+  return e instanceof Ktx2CanceledError || e?.name === "Ktx2CanceledError" || e?.name === "SceneTextureAbort";
+}
 async function loadTex2D(url, withMips = true) {
+  if (_sceneTextureAborted) throw new SceneTextureAbort();
   if (_ktx2Mgr) {
-    const kt = await _ktx2Mgr.tryLoadTex2D(url, withMips);
-    if (kt) return kt;
+    try {
+      const kt = await _ktx2Mgr.tryLoadTex2D(url, withMips);
+      if (kt) return kt;
+    } catch (e) {
+      // Cancellation during close/switch must NOT fall through to bitmap loads
+      // on a device that teardown is about to (or has) destroyed.
+      if (isKtxCanceled(e) || _sceneTextureAborted) throw new SceneTextureAbort(e);
+      throw e;
+    }
   }
+  if (_sceneTextureAborted) throw new SceneTextureAbort();
   return makeTex2D(_activeGpuDevice, await loadBmp(url), withMips, true);
 }
 async function loadTexArray(urls) {
+  if (_sceneTextureAborted) throw new SceneTextureAbort();
   if (_ktx2Mgr) {
-    const kt = await _ktx2Mgr.tryLoadTexArray(urls);
-    if (kt) return kt;
+    try {
+      const kt = await _ktx2Mgr.tryLoadTexArray(urls);
+      if (kt) return kt;
+    } catch (e) {
+      if (isKtxCanceled(e) || _sceneTextureAborted) throw new SceneTextureAbort(e);
+      throw e;
+    }
   }
+  if (_sceneTextureAborted) throw new SceneTextureAbort();
   const bmps = await Promise.all(urls.map(u => loadBmp(u)));
   const t = makeTexArray(_activeGpuDevice, bmps);
   for (const b of bmps) { try { b.close?.(); } catch {} }
@@ -12901,9 +12930,15 @@ struct PilotHIn {
   const teardownScene03 = () => {
     if (sceneDestroyed) return;
     sceneDestroyed = true;
+    // Flip the texture-chain abort gate BEFORE terminating the loader so every
+    // in-flight load unwinds as cancellation instead of starting bitmap work on
+    // the device we are about to destroy.
+    _sceneTextureAborted = true;
     try { s03Pan?.destroy?.(); } catch {}
     try { s03Hotspots?.destroy?.(); } catch {}
+    _ktx2MgrLast = _ktx2Mgr;
     try { _ktx2Mgr?.terminate?.(); } catch {}
+    _ktx2Mgr = null;
     s03Audio.destroy();
     if (s03RafId) cancelAnimationFrame(s03RafId);
     if (clockTimerId) clearInterval(clockTimerId);
@@ -12913,6 +12948,17 @@ struct PilotHIn {
     try { ctx.unconfigure(); } catch {}
     try { device.destroy(); } catch {}
   };
+  // Automation/verification hook: deterministic close + introspection for the
+  // compressed-texture lifecycle checks (live loader, last terminated loader's
+  // stats, abort/destroy state). Safe in production: read-only getters.
+  try {
+    window.__scene03 = {
+      teardown: teardownScene03,
+      getKtx: () => _ktx2Mgr, getLastKtx: () => _ktx2MgrLast,
+      aborted: () => _sceneTextureAborted,
+      destroyed: () => sceneDestroyed,
+    };
+  } catch {}
   if (!isEmbedded) {
     mountChannelBar({
       container: document.getElementById("ch-slot"),
@@ -15215,7 +15261,13 @@ struct PilotHIn {
   s03RafId = requestAnimationFrame(loop);
 }
 
-main().catch(showErr);
+main().catch((e) => {
+  // Teardown/channel-switch aborts unwind an in-flight boot/load chain on
+  // purpose; they must not surface as a WebGPU error overlay or notify the shell
+  // as a failed scene.
+  if (_sceneTextureAborted || isKtxCanceled(e)) return;
+  showErr(e);
+});
 </script>
 </body>
 </html>

@@ -697,11 +697,15 @@ const server = createServer(async (req, res) => {
     res.end(cleanP === '/debug.js' ? 'Not found' : 'Protected asset — requires server trigger');
     return;
   }
-  const rel = normalize(cleanP).replace(/^(\.\.[/\\])+/, '').replace(/^[/\\]+/, '');
-  // Resolve web/ first, and follow web/scenes -> scenes/ cleanly
+  // URL pathnames always use '/'; on Windows path.normalize() converts them to
+  // '\', which would defeat the 'scenes/' prefix check below and 404 every
+  // /scenes/... asset served by `npm run serve` on Windows.
+  const relUrl = cleanP.replace(/^[/\\]+/, '').replace(/\\/g, '/');
+  const rel = normalize(relUrl);
+  // Resolve web/ first (the site root is web/), and follow web/scenes -> scenes/ cleanly
   let absPath = resolve(WEB_DIR, rel);
-  if (!existsSync(absPath) && rel.startsWith('scenes/')) {
-    absPath = resolve(ROOT, rel);
+  if (!existsSync(absPath) && relUrl.startsWith('scenes/')) {
+    absPath = resolve(ROOT, relUrl);
   }
   if (!absPath.startsWith(WEB_DIR) && !absPath.startsWith(SCENES_DIR)) {
     res.writeHead(403); res.end('Forbidden'); return;
