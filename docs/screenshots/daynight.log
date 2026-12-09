@@ -1,0 +1,24 @@
+[smoke] WebGL renderer: ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)
+[smoke] url: http://127.0.0.1:64697/?systems=world%2Cplayer%2Ccamera&autotest=daynight
+[console.debug] [vite] connecting...
+[console.debug] [vite] connected.
+[console.warning] [.WebGL-0x372c00190800]GL Driver Message (OpenGL, Performance, GL_CLOSE_PATH_NV, High): GPU stall due to ReadPixels
+[console.info] [world] generated in 170 ms: 228 nodes, 391 edges, 852 buildings, 301 meshes, 192k tris, 6417 colliders
+[smoke] game ready
+[console.warning] [.WebGL-0x372c00190800]GL Driver Message (OpenGL, Performance, GL_CLOSE_PATH_NV, High): GPU stall due to ReadPixels
+[console.warning] [.WebGL-0x372c00190800]GL Driver Message (OpenGL, Performance, GL_CLOSE_PATH_NV, High): GPU stall due to ReadPixels
+[console.warning] [.WebGL-0x372c00190800]GL Driver Message (OpenGL, Performance, GL_CLOSE_PATH_NV, High): GPU stall due to ReadPixels (this message will no longer repeat)
+[console.log] AUTOTEST PASS daynight/day-is-dark-night-is-lit
+[console.log] AUTOTEST PASS daynight/night-saturates
+[console.log] AUTOTEST PASS daynight/dusk-and-dawn-are-continuous
+[console.log] AUTOTEST PASS daynight/all-districts-share-one-night-level
+[console.log] AUTOTEST PASS daynight/jump-and-rewind-match-playing-through
+[console.log] AUTOTEST PASS daynight/ten-laps-no-drift-and-no-new-gpu-resources
+[console.log] AUTOTEST PASS daynight/draw-calls-stable-at-night
+[console.log] AUTOTEST PASS daynight/no-errors-after-run
+[console.log] AUTOTEST PASS daynight
+[smoke] perf {"fps":10,"frameMs":1.42,"drawCalls":109,"triangles":592440,"bodies":1,"colliders":6418,"counts":{"buildings":852,"staticMeshes":301},"sampledAt":20162.700000047684}
+[smoke] systems [{"id":"world","enabled":true,"priority":100},{"id":"player","enabled":true,"priority":150},{"id":"camera","enabled":true,"priority":190}]
+[smoke] screenshot docs/screenshots/daynight.png
+[smoke] console errors: 0, warnings: 4, page errors: 0, autotest failed: false
+[smoke] result: PASS

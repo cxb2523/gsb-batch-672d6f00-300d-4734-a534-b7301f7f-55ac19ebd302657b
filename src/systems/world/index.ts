@@ -62,6 +62,8 @@ export class WorldSystem implements GameSystem {
   update(dt: number): void {
     const player = this.game.systems.has('player') ? this.game.player : undefined;
     if (player) this.focus.copy(player.position);
+    // The whole day/night state is recomputed from `time.hour` here, so a clock jump,
+    // a fast-forward or a rewind lands on the correct lighting in this same frame.
     this.dayNight.update(dt, player ? this.focus : null);
     const night = this.dayNight.night01;
     this.city.materials.setNight(night);
@@ -87,6 +89,24 @@ export class WorldSystem implements GameSystem {
     landmarks: (): string[] => this.landmarks.list.map((l) => l.id),
     stats: (): Record<string, unknown> => ({ ...this.city.stats, nodes: this.roadGraph.nodes.length, edges: this.roadGraph.edges.length }),
     night: (): number => this.dayNight.night01,
+    /** Snapshot of everything the day/night cycle drives (for tests and bug reports). */
+    light: (): Record<string, number> => {
+      const dn = this.dayNight;
+      const m = this.city.materials;
+      const night = dn.night01;
+      return {
+        hour: this.game.time.hour,
+        night01: night,
+        sunElevation: dn.sunElevation,
+        sunIntensity: dn.sun.intensity,
+        hemiIntensity: dn.hemi.intensity,
+        fogFar: dn.fog.far,
+        windowGain: m.walls.emissiveIntensity,
+        neonBrightness: m.neon.color.r,
+        lampBrightness: m.lampGlow.color.r,
+        signBrightness: m.signs.color.r,
+      };
+    },
     inWater: (x: unknown, z: unknown): boolean => this.isInWater({ x: Number(x), y: 0, z: Number(z) }),
     ground: (x: unknown, z: unknown): number | null => this.game.physics.groundHeightAt(Number(x), Number(z)),
   };

@@ -97,8 +97,12 @@ export const VehicleConfig = {
   },
 
   lights: {
-    /** Headlights come on automatically above this night level (0..1). */
-    autoOnNight: 0.5,
+    /**
+     * Headlights come on automatically once night01 passes this level. Kept well below
+     * 0.5 so they switch on early in dusk while the glow is still dim, which hides the
+     * on/off transition (the glow itself ramps continuously with night01).
+     */
+    autoOnNight: 0.12,
     /** Police light bar red/blue alternation period. */
     sirenFlashPeriod: 0.5,
   },

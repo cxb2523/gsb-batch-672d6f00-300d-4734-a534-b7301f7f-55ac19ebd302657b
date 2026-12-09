@@ -50,6 +50,12 @@ export class VehicleRenderer {
   private readonly spinQuat = new Quaternion();
   private readonly color = new Color();
   private readonly base = new Color();
+  /** Headlight / taillight colours for the current night level (recomputed once per frame). */
+  private readonly litHead = new Color();
+  private readonly litTail = new Color();
+  private readonly taxiColor = new Color();
+  /** Night level for the frame currently being written (set at the top of `write`). */
+  private dusk = 0;
   /** Slots whose matrices are currently non-zero (so hiding writes once). */
   private readonly shown: boolean[];
 
@@ -113,12 +119,16 @@ export class VehicleRenderer {
     const lightsOn = v.state.lightsOn && !wrecked;
     const braking = !wrecked && v.hasController && v.controls.brake > 0.1 && v.state.forwardSpeed > 0.3;
     const sirenRed = v.state.sirenOn && (timeSec % VehicleConfig.lights.sirenFlashPeriod) * 2 < VehicleConfig.lights.sirenFlashPeriod;
+    // Lights warm up with the same dusk ramp the city uses, so no car "pops" on a frame.
+    this.dusk = night01;
+    this.litHead.copy(HEAD_OFF).lerp(HEAD_ON, this.dusk);
+    this.litTail.copy(TAIL_OFF).lerp(TAIL_ON, this.dusk);
 
     // Parts absent from this archetype (light bar, taxi sign) collapse to zero scale.
     let presentMask = 0;
     for (let i = 0; i < parts.length; i++) {
       const p = parts[i];
-      this.writePart(v, slot, p, night01, lightsOn, braking, sirenRed, wrecked);
+      this.writePart(v, slot, p, lightsOn, braking, sirenRed, wrecked);
       if (p.kind === 'lightbar') presentMask |= 1;
       if (p.kind === 'taxiSign') presentMask |= 2;
     }
@@ -126,7 +136,7 @@ export class VehicleRenderer {
     if (!(presentMask & 2)) (this.meshes.get('taxiSign') as InstancedMesh).setMatrixAt(slot, ZERO_MATRIX);
   }
 
-  private writePart(v: Vehicle, slot: number, p: CarPart, night01: number, lightsOn: boolean, braking: boolean, sirenRed: boolean, wrecked: boolean): void {
+  private writePart(v: Vehicle, slot: number, p: CarPart, lightsOn: boolean, braking: boolean, sirenRed: boolean, wrecked: boolean): void {
     const mesh = this.meshes.get(p.kind) as InstancedMesh;
     const index = slot * CAR_PART_INSTANCES[p.kind] + p.index;
     this.pos.copy(p.offset).applyQuaternion(v.quaternion).add(v.position);
@@ -156,18 +166,18 @@ export class VehicleRenderer {
         c.copy(RUBBER);
         break;
       case 'headlight':
-        c.copy(wrecked ? HEAD_WRECK : lightsOn ? HEAD_ON : HEAD_OFF);
+        c.copy(wrecked ? HEAD_WRECK : lightsOn ? this.litHead : HEAD_OFF);
         break;
       case 'taillight':
-        c.copy(wrecked ? TAIL_WRECK : braking ? TAIL_BRAKE : lightsOn ? TAIL_ON : TAIL_OFF);
+        c.copy(wrecked ? TAIL_WRECK : braking ? TAIL_BRAKE : lightsOn ? this.litTail : TAIL_OFF);
         break;
       case 'lightbar':
         c.copy(wrecked ? DARK_WRECK : v.state.sirenOn ? (sirenRed ? BAR_RED : BAR_BLUE) : BAR_OFF);
         break;
       case 'taxi':
-        c.copy(wrecked ? DARK_WRECK : night01 > 0.5 ? TAXI_SIGN : TAXI_SIGN_DAY);
-        break;
-    }
+        // Lamp brightness follows the dusk ramp instead of snapping at a threshold.
+        c.copy(wrecked ? DARK_WRECK : this.taxiColor.copy(TAXI_SIGN_DAY).lerp(TAXI_SIGN, this.dusk));
+        break;    }
     mesh.setColorAt(index, c);
   }
 

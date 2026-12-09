@@ -58,9 +58,9 @@ export const Config = {
     sunriseHour: 6.25,
     sunsetHour: 19.0,
     /** Sun elevation (sin) below which lamps/neon/windows are fully on. */
-    lampsOnElevation: 0.02,
-    /** Sun elevation above which they are fully off; ramps between. */
-    lampsOffElevation: 0.22,
+    lampsOnElevation: -0.05,
+    /** Sun elevation above which they are fully off; the dusk ramp spans this band. */
+    lampsOffElevation: 0.38,
     fogNear: 260,
     fogFar: 1700,
     sunIntensityDay: 3.2,
