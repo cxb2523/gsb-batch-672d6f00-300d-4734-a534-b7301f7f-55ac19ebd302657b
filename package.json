@@ -1,0 +1,43 @@
+{
+  "name": "webgl-memory",
+  "version": "1.1.3",
+  "description": "A WebGL memory tracker",
+  "main": "webgl-memory.js",
+  "module": "webgl-memory.js",
+  "type": "module",
+  "scripts": {
+    "build": "rollup -c",
+    "check-ci": "npm run eslint && npm run build && npm run test",
+    "eslint": "eslint \"**/*.js\"",
+    "pre-push": "npm run eslint && npm run test",
+    "test": "npm run test-browser",
+    "test-browser": "node test/puppeteer.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/greggman/webgl-memory.git"
+  },
+  "keywords": [
+    "webgl"
+  ],
+  "author": "Gregg Tavares",
+  "license": "MIT",
+  "bugs": {
+    "url": "https://github.com/greggman/webgl-memory/issues"
+  },
+  "files": [
+    "webgl-memory.js"
+  ],
+  "homepage": "https://github.com/greggman/webgl-memory#readme",
+  "devDependencies": {
+    "@rollup/plugin-node-resolve": "^15.2.3",
+    "eslint": "^8.57.0",
+    "eslint-plugin-html": "^8.1.1",
+    "eslint-plugin-one-variable-per-var": "^0.0.3",
+    "eslint-plugin-optional-comma-spacing": "^0.0.4",
+    "eslint-plugin-require-trailing-comma": "^0.0.1",
+    "express": "^4.21.2",
+    "puppeteer": "^23.11.1",
+    "rollup": "^4.29.1"
+  }
+}
