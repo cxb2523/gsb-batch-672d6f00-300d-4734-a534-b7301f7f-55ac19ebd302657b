@@ -29,6 +29,7 @@ import { NOISE_SIZE, noiseLattice, noiseQuads } from './noise.js';
 import { parheliaAmounts, parheliaRects, parheliaShape } from './parhelia.js';
 import { hasVisibleScenery } from './scenery.js';
 import { SOFT_SLOT, SkyCacheScheduler, stackSignature, stateAhead, type CacheBuild, type Keyframe as CacheKeyframe, type SkyCacheOptions } from './skycache.js';
+import { detectSkyCacheCaps, SkyCacheGfx, type SkyCacheCaps } from './skycache-gfx.js';
 import { MORPH_FRAG } from './shaders/morph.js';
 import { fragSource } from './shaders/variants.js';
 import { VERT } from './shaders/vert.js';
@@ -395,28 +396,32 @@ export class AtmosphereRenderer {
   private cloudFbo: WebGLFramebuffer | null = null;
   private cloudTex: WebGLTexture | null = null;
   private cloudSize: [number, number] = [0, 0];
-  // the sky cache (RendererOptions.skyCache): its schedule, its three
-  // keyframe slots and its soft map, the state each slot is built for, and
-  // the programs it drew the last frame with
+  // the sky cache (RendererOptions.skyCache): its schedule, its GL generations
+  // (the three keyframe slots and its soft map, each with its motion and morph
+  // targets), the state each slot is built for, and the programs it drew the
+  // last frame with
   private sky: SkyCacheScheduler | null = null;
-  private skyTex: (WebGLTexture | null)[] = [null, null, null, null];
-  private skyFbo: (WebGLFramebuffer | null)[] = [null, null, null, null];
+  /** the options the cache was constructed with (for a runtime toggle back on) */
+  private readonly skyOptions: SkyCacheOptions | null;
+  /** the generation the scheduler's current slots draw into and the composite reads */
+  private skyGfx: SkyCacheGfx | null = null;
+  /** the previous generation, kept until the swap frame's composite is done, then released */
+  private skyGfxRetiring: SkyCacheGfx | null = null;
+  /** the context facts the cache's targets and programs need, once per context */
+  private skyCaps: SkyCacheCaps | null = null;
   private skyState: (AtmosphereState | null)[] = [null, null, null, null];
   private skyPrev: AtmosphereState | null = null;
   private skyPrevClock = 0;
-  // each slot's motion, its second target (null: no motion compensation),
-  // and the extension that draws both at once, asked for when the context
-  // is made (the build's source depends on it)
-  private skyFlow: (WebGLTexture | null)[] = [null, null, null, null];
+  // each slot's motion, its second target (held by the generation), and the
+  // extension that draws both at once, asked for when the context is made (the
+  // build's source depends on it)
   private skyDraw: WEBGL_draw_buffers | null = null;
   // each slot's morph from the keyframe before it (MORPH_FRAG), a quarter
-  // the size each way, and the program that finds it
-  private skyMorph: (WebGLTexture | null)[] = [null, null, null, null];
-  private skyMorphFbo: (WebGLFramebuffer | null)[] = [null, null, null, null];
+  // the size each way, and the program that finds it (the targets are the
+  // generation's skyMorph arrays)
   private morph: { program: WebGLProgram; u: Uniforms } | null = null;
   private morphLink: WebGLProgram | null = null;
   private morphFailed = false;
-  private skySize: [number, number] = [0, 0];
   private skySupport: boolean | null = null;
   private skyKeys: number[] = [];
   private skyReason = 'off';
@@ -449,7 +454,10 @@ export class AtmosphereRenderer {
     this.raysWanted = options.rays ?? 0;
     this.cbMode = cbModeOf(options.cumulonimbus);
     this.split = options.cloudScale !== undefined;
-    if (options.skyCache) this.sky = new SkyCacheScheduler(options.skyCache === true ? {} : options.skyCache);
+    this.skyOptions = options.skyCache
+      ? (options.skyCache === true ? {} : options.skyCache)
+      : null;
+    if (this.skyOptions) this.sky = new SkyCacheScheduler(this.skyOptions);
     canvas.addEventListener('webglcontextlost', this.onLost);
     canvas.addEventListener('webglcontextrestored', this.onRestored);
     this.init();
@@ -539,6 +547,109 @@ export class AtmosphereRenderer {
    */
   get skyCache(): boolean {
     return this.sky !== null && this.gl !== null && this.skySupport !== false;
+  }
+
+  /**
+   * Switch the sky cache on or off at run time (the option is constructor-only
+   * in {@link RendererOptions}, but a host may toggle the feature — e.g. an
+   * A/B probe or a settings control). Turning off releases every cache target
+   * and the morph program at once and the next frame draws straight; turning
+   * it back on builds a fresh schedule and generation, and the cache warms
+   * from its soft map exactly as on construction. A context that proved
+   * unable to run the cache (missing half floats, an allocation failure) is
+   * re-probed on switch-on, so a transient out-of-memory can recover.
+   */
+  set skyCache(on: boolean) {
+    const hasScheduler = this.sky !== null;
+    if (on === hasScheduler) {
+      // An explicit set-true while a scheduler exists but the context refused
+      // the cache (missing extensions or a failed allocation) re-probes and
+      // starts a fresh schedule, so a transient out-of-memory can recover.
+      if (on && this.skySupport === false) this.turnSkyOn();
+      return;
+    }
+    if (on) this.turnSkyOn();
+    else this.turnSkyOff();
+  }
+
+  private turnSkyOff(): void {
+    const gl = this.gl;
+    if (gl) this.disposeSkyGfx(gl);
+    if (this.morph) { gl?.deleteProgram(this.morph.program); this.morph = null; }
+    if (this.morphLink) { gl?.deleteProgram(this.morphLink); this.morphLink = null; }
+    this.morphFailed = false;
+    this.sky = null;
+    this.skyCaps = null;
+    this.skyDraw = null;
+    this.skySupport = null;
+    this.skyKeys = [];
+    this.skyReason = 'off';
+    this.skyMix = -1;
+    this.skyState = [null, null, null, null];
+    this.skyPrev = null;
+    this.skyPrevClock = 0;
+  }
+
+  private turnSkyOn(): void {
+    this.sky = new SkyCacheScheduler(this.skyOptions ?? {});
+    this.skySupport = null;
+    this.skyCaps = null;
+    this.skyDraw = null;
+    this.skyKeys = [];
+    this.skyReason = 'off';
+    this.skyMix = -1;
+    this.skyState = [null, null, null, null];
+    this.skyPrev = null;
+    this.skyPrevClock = 0;
+    const gl = this.gl;
+    if (gl && !this.lost) {
+      this.skyCaps = detectSkyCacheCaps(gl, this.sky.motion);
+      this.skyDraw = this.skyCaps.drawBuffers;
+      if (!this.skyCaps.supported) this.skySupport = false;
+    }
+  }
+
+  /**
+   * The generation matching the plan's sizes, staging a replacement beside
+   * the one on screen: a size/precision change allocates the new generation
+   * first and leaves the old one reachable until the frame's composite has
+   * been drawn ({@link commitSkyGfx}); an allocation or capability failure
+   * returns null and the caller falls back to direct drawing after
+   * {@link disposeSkyGfx}.
+   */
+  private ensureSkyGfx(gl: WebGLRenderingContext, size: [number, number], softSize: [number, number]): SkyCacheGfx | null {
+    if (this.skySupport === false) return null;
+    if (this.skyGfx && this.skyGfx.matches(size, softSize)) return this.skyGfx;
+    const caps = this.skyCaps ?? detectSkyCacheCaps(gl, this.sky?.motion ?? true);
+    this.skyCaps = caps;
+    this.skyDraw = caps.drawBuffers;
+    if (!caps.supported) { this.skySupport = false; return null; }
+    const next = SkyCacheGfx.create(gl, size, softSize, caps);
+    if (!next) { this.skySupport = false; return null; }
+    // Stage the swap: the current generation stays alive for this frame; the
+    // new one becomes what the draws below target. commitSkyGfx releases the
+    // previous generation once the new frame is fully composited.
+    this.skyGfxRetiring = this.skyGfx;
+    this.skyGfx = next;
+    if (this.sky) this.sky.layers = next.layers;
+    if (next.layers > 1) this.morphProgram(gl);
+    return next;
+  }
+
+  /** release the generation replaced by the one this frame displayed */
+  private commitSkyGfx(gl: WebGLRenderingContext): void {
+    if (this.skyGfxRetiring) {
+      this.skyGfxRetiring.dispose(gl);
+      this.skyGfxRetiring = null;
+    }
+  }
+
+  /** release every cache generation (fallback after a failed rebuild, dispose, context loss aside) */
+  private disposeSkyGfx(gl: WebGLRenderingContext): void {
+    this.skyGfx?.dispose(gl);
+    this.skyGfxRetiring?.dispose(gl);
+    this.skyGfx = null;
+    this.skyGfxRetiring = null;
   }
 
   /**
@@ -650,15 +761,14 @@ export class AtmosphereRenderer {
     this.cloudTex = null;
     this.cloudSize = [0, 0];
     this.cloudSupport = null;
-    this.skyTex = [null, null, null, null];
-    this.skyFbo = [null, null, null, null];
-    this.skyFlow = [null, null, null, null];
-    this.skyMorph = [null, null, null, null];
-    this.skyMorphFbo = [null, null, null, null];
+    // handles from the lost context are dead; generations are dropped without
+    // delete (the context is gone) and rebuilt on the next frame
+    this.skyGfx = null;
+    this.skyGfxRetiring = null;
+    this.skyCaps = null;
     this.morph = null;
     this.morphLink = null;
     this.morphFailed = false;
-    this.skySize = [0, 0];
     this.skySupport = null;
     this.skyKeys = [];
     this.sky?.reset();
@@ -686,12 +796,9 @@ export class AtmosphereRenderer {
     // there is no cache to speak of: mixed as they stand, the keyframes are a
     // crossfade plain to see, so unless that is what was asked for (motion:
     // false) every frame is drawn directly
-    this.skyDraw = this.sky?.motion ? gl.getExtension('WEBGL_draw_buffers') : null;
-    if (this.sky && (!gl.getExtension('OES_texture_half_float') || !gl.getExtension('OES_texture_half_float_linear')
-      || (gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS) as number) < 8
-      || (this.sky.motion && (!this.skyDraw || (gl.getParameter(this.skyDraw.MAX_DRAW_BUFFERS_WEBGL) as number) < 2)))) {
-      this.skySupport = false;
-    }
+    this.skyCaps = this.sky ? detectSkyCacheCaps(gl, this.sky.motion) : null;
+    this.skyDraw = this.skyCaps?.drawBuffers ?? null;
+    if (this.sky && !this.skyCaps!.supported) this.skySupport = false;
     // On Windows, linkProgram is where ANGLE hands the whole shader to the
     // D3D compiler, and reading LINK_STATUS is what waits for it. Asking the
     // driver whether it's finished instead keeps the page alive through it.
@@ -1220,7 +1327,13 @@ export class AtmosphereRenderer {
   takeSkyCacheStats(): { reason: string; mix: number; texelsPerRad: number; size: [number, number]; bytes: number; texelsBuilt: number } | null {
     const c = this.sky;
     if (!c) return null;
-    const out = { reason: this.skyReason, mix: this.skyMix, texelsPerRad: c.texelsPerRad, size: c.size, bytes: c.bytes, texelsBuilt: c.texelsBuilt };
+    // the bytes actually allocated for the active generation (one set, never
+    // the retiring overlap after the frame has committed)
+    const out = {
+      reason: this.skyReason, mix: this.skyMix, texelsPerRad: c.texelsPerRad,
+      size: this.skyGfx?.size ?? c.size, bytes: this.skyGfx?.bytes() ?? c.bytes,
+      texelsBuilt: c.texelsBuilt,
+    };
     c.texelsBuilt = 0;
     return out;
   }
@@ -1272,7 +1385,20 @@ export class AtmosphereRenderer {
     });
     this.skyReason = plan.reason;
     this.skyMix = plan.show ? plan.show.mix : -1;
-    if ((plan.builds.length || plan.show) && !this.skyTargets(gl, plan.size, plan.softSize)) return no('unsupported');
+    // The generation for this plan's sizes. A size/precision change stages a
+    // fresh generation beside the old one; the old targets stay alive until
+    // this frame's new composite has sampled the new generation, and are
+    // released by commitSkyGfx at the end of the frame.
+    const needsGfx = plan.builds.length > 0 || !!plan.show;
+    const gfx = needsGfx ? this.ensureSkyGfx(gl, plan.size, plan.softSize) : null;
+    if (needsGfx && !gfx) {
+      // the new generation could not be made (missing targets or an
+      // out-of-memory): release whatever generation is held and go straight
+      // to the direct draw this frame and every frame until a toggle/restore
+      this.disposeSkyGfx(gl);
+      return no('unsupported');
+    }
+    if (!gfx) return false;   // a plan with no builds and no show: direct draw
     for (const b of plan.builds) {
       // (the state it will be shown in, as far as the state's way now tells,
       // kept for all of its build: a state on the move would tear a keyframe
@@ -1283,23 +1409,26 @@ export class AtmosphereRenderer {
         const run = windOff + evo - this.skyPrevClock;
         this.skyState[b.key.slot] = stateAhead(s, this.skyPrev ?? s, run > 0 ? Math.max(0, (b.key.clock - windOff - evo) / run) : 0);
       }
-      this.drawKeyframeSlice(gl, vb, b, this.skyState[b.key.slot] ?? s);
+      this.drawKeyframeSlice(gl, vb, b, this.skyState[b.key.slot] ?? s, gfx);
       // and as much of how it reshapes from the one before it as its built columns tell
-      if (this.skyMorph[b.key.slot]) this.drawMorph(gl, b.key, b.prev, b.done);
+      if (gfx.morphFbo[b.key.slot]) this.drawMorph(gl, b.key, b.prev, b.done, gfx);
     }
     this.skyPrev = stateAhead(s, s, 0);
     this.skyPrevClock = windOff + evo;
-    if (!plan.show) return false;
+    if (!plan.show) { this.commitSkyGfx(gl); return false; }
     const { a, b, mix } = plan.show;
-    this.drawComposite(gl, vc, a, b, mix, timeSec, s, camera, windOff, evo);
+    this.drawComposite(gl, vc, a, b, mix, timeSec, s, camera, windOff, evo, undefined, gfx);
     if (kd !== kc) {
       const rects = parheliaRects(s, camera, w, h, evo);
       const vd = rects.length ? this.ensure(kd) : null;
       if (vd?.linked) {
-        this.drawComposite(gl, vd, a, b, mix, timeSec, s, camera, windOff, evo, rects);
+        this.drawComposite(gl, vd, a, b, mix, timeSec, s, camera, windOff, evo, rects, gfx);
         this.current = vc;
       }
     }
+    // the new frame is fully drawn (and its draws are ordered after the
+    // generation's uploads); only now return the previous generation's memory
+    this.commitSkyGfx(gl);
     return true;
   }
 
@@ -1307,24 +1436,24 @@ export class AtmosphereRenderer {
   private drawComposite(
     gl: WebGLRenderingContext, v: Variant, a: CacheKeyframe, b: CacheKeyframe, mix: number,
     timeSec: number, s: AtmosphereState, camera: Camera, windOff: number, evo: number,
-    rects?: [number, number, number, number][],
+    rects: [number, number, number, number][] | undefined, gfx: SkyCacheGfx,
   ): void {
     const w = this.canvas.width, h = this.canvas.height;
     this.bind(v, timeSec, s, windOff, evo);
     const u = this.u;
     gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.skyTex[a.slot]);
+    gl.bindTexture(gl.TEXTURE_2D, gfx.tex[a.slot]);
     gl.activeTexture(gl.TEXTURE4);
-    gl.bindTexture(gl.TEXTURE_2D, this.skyTex[b.slot]);
+    gl.bindTexture(gl.TEXTURE_2D, gfx.tex[b.slot]);
     // their motion (without it — no second target on this context — the
     // composite reads nothing to move and mixes them as they stand)
     gl.activeTexture(gl.TEXTURE5);
-    gl.bindTexture(gl.TEXTURE_2D, this.skyFlow[a.slot]);
+    gl.bindTexture(gl.TEXTURE_2D, gfx.flow[a.slot]);
     gl.activeTexture(gl.TEXTURE6);
-    gl.bindTexture(gl.TEXTURE_2D, this.skyFlow[b.slot]);
+    gl.bindTexture(gl.TEXTURE_2D, gfx.flow[b.slot]);
     gl.activeTexture(gl.TEXTURE7);
     // (nothing to go along from the soft map, whose reads then all come back zero)
-    gl.bindTexture(gl.TEXTURE_2D, a.slot === SOFT_SLOT ? null : this.skyMorph[b.slot]);
+    gl.bindTexture(gl.TEXTURE_2D, a.slot === SOFT_SLOT ? null : gfx.morph[b.slot]);
     gl.activeTexture(gl.TEXTURE0);
     uniform4f(gl, u.u_map0, a.rect.azC, a.rect.el0, a.rect.azSpan, a.rect.elSpan);
     uniform4f(gl, u.u_map1, b.rect.azC, b.rect.el0, b.rect.azSpan, b.rect.elSpan);
@@ -1358,7 +1487,7 @@ export class AtmosphereRenderer {
    * at. The scissor keeps the draw to the slice; the viewport and u_frame
    * stay the whole map, so every texel's direction is the map's own
    */
-  private drawKeyframeSlice(gl: WebGLRenderingContext, v: Variant, build: CacheBuild, s: AtmosphereState): void {
+  private drawKeyframeSlice(gl: WebGLRenderingContext, v: Variant, build: CacheBuild, s: AtmosphereState, gfx: SkyCacheGfx): void {
     const { key, c0, c1, step } = build;
     const [W, H] = key.size;
     this.bind(v, key.clocks.time, s, key.clocks.wind, key.clocks.evo);
@@ -1371,7 +1500,7 @@ export class AtmosphereRenderer {
     gl.activeTexture(gl.TEXTURE0);
     // (the sheets' crawl with evolution, in units of wind: see MV_STRAT)
     uniform1f(gl, u.u_evoPerWind, build.evoPerWind);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.skyFbo[key.slot]);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, gfx.fbo[key.slot]);
     gl.viewport(0, 0, W, H);
     gl.enable(gl.SCISSOR_TEST);
     gl.scissor(c0, key.box.r0, c1 - c0, key.box.r1 - key.box.r0);
@@ -1396,10 +1525,10 @@ export class AtmosphereRenderer {
    * keyframe's search in one frame. With no keyframe before it (the first of
    * a run) there is nothing to find, and the target is cleared: nothing moves
    */
-  private drawMorph(gl: WebGLRenderingContext, key: CacheKeyframe, prev: CacheKeyframe | null, done: boolean): void {
-    const fbo = this.skyMorphFbo[key.slot];
+  private drawMorph(gl: WebGLRenderingContext, key: CacheKeyframe, prev: CacheKeyframe | null, done: boolean, gfx: SkyCacheGfx): void {
+    const fbo = gfx.morphFbo[key.slot];
     if (!fbo) return;
-    const [W, H] = this.skySize;
+    const [W, H] = gfx.size;
     const w = Math.ceil(W / 4), h = Math.ceil(H / 4);
     // the morph's columns to find this frame: from where it stands to as far
     // as the built columns hold every read
@@ -1423,8 +1552,8 @@ export class AtmosphereRenderer {
       gl.useProgram(p.program);
       const u = p.u;
       const units: [number, WebGLTexture | null][] = [
-        [gl.TEXTURE1, this.skyTex[prev.slot]], [gl.TEXTURE4, this.skyTex[key.slot]],
-        [gl.TEXTURE5, this.skyFlow[prev.slot]], [gl.TEXTURE6, this.skyFlow[key.slot]],
+        [gl.TEXTURE1, gfx.tex[prev.slot]], [gl.TEXTURE4, gfx.tex[key.slot]],
+        [gl.TEXTURE5, gfx.flow[prev.slot]], [gl.TEXTURE6, gfx.flow[key.slot]],
       ];
       for (const [unit, tex] of units) { gl.activeTexture(unit); gl.bindTexture(gl.TEXTURE_2D, tex); }
       gl.activeTexture(gl.TEXTURE0);
@@ -1495,99 +1624,10 @@ export class AtmosphereRenderer {
     return this.morph;
   }
 
-  /**
-   * The sky cache's three keyframe slots and its soft map, half-float, (re)made to size.
-   * false — and the cache stays off for this context — where half floats
-   * cannot be rendered to and filtered
-   */
-  private skyTargets(gl: WebGLRenderingContext, size: [number, number], softSize: [number, number]): boolean {
-    if (this.skySupport === false) return false;
-    if (this.skyFbo[0] && this.skySize[0] === size[0] && this.skySize[1] === size[1]) return true;
-    const hf = gl.getExtension('OES_texture_half_float');
-    const hfLinear = gl.getExtension('OES_texture_half_float_linear');
-    gl.getExtension('EXT_color_buffer_half_float');
-    if (!hf || !hfLinear) { this.skySupport = false; return false; }
-    const mk = (w = size[0], h = size[1]): WebGLTexture | null => {
-      const tex = gl.createTexture();
-      if (!tex) return null;
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, hf.HALF_FLOAT_OES, null);
-      // NPOT: clamped, and no mips — the composite reads it bilinear, and
-      // the seam's spare texels stand in for a repeat
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.bindTexture(gl.TEXTURE_2D, null);
-      gl.activeTexture(gl.TEXTURE0);
-      return tex;
-    };
-    // The motion is a second target of the same half-float RGBA (a draw into
-    // two must draw into alike: an 8-bit second is FRAMEBUFFER_UNSUPPORTED
-    // on Metal), twice the slots' memory
-    const db = this.skyDraw;
-    this.freeSky(gl);
-    let ok = true;
-    for (let i = 0; i < 4 && ok; i++) {
-      const [w, h] = i === SOFT_SLOT ? softSize : size;
-      const tex = mk(w, h), flow = db ? mk(w, h) : null, fbo = gl.createFramebuffer();
-      this.skyTex[i] = tex;
-      this.skyFlow[i] = flow;
-      this.skyFbo[i] = fbo;
-      if (!tex || !fbo || (db && !flow)) { ok = false; break; }
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-      if (db && flow) {
-        gl.framebufferTexture2D(gl.FRAMEBUFFER, db.COLOR_ATTACHMENT1_WEBGL, gl.TEXTURE_2D, flow, 0);
-        db.drawBuffersWEBGL([db.COLOR_ATTACHMENT0_WEBGL, db.COLOR_ATTACHMENT1_WEBGL]);
-      }
-      ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
-      if (ok && db && i !== SOFT_SLOT) {
-        // and its morph (MORPH_FRAG), a quarter the size each way, cleared:
-        // until one is found, nothing moves
-        const m = mk(Math.ceil(size[0] / 4), Math.ceil(size[1] / 4)), mf = gl.createFramebuffer();
-        this.skyMorph[i] = m;
-        this.skyMorphFbo[i] = mf;
-        if (!m || !mf) ok = false;
-        else {
-          gl.bindFramebuffer(gl.FRAMEBUFFER, mf);
-          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, m, 0);
-          ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
-          if (ok) { gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); }
-        }
-      }
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    }
-    // (a context out of memory for all this says so here, and goes on drawing directly)
-    if (!ok || gl.getError() === gl.OUT_OF_MEMORY) {
-      this.freeSky(gl);
-      this.skySupport = false;
-      return false;
-    }
-    this.skySupport = true;
-    this.skySize = [size[0], size[1]];
-    this.sky!.layers = db ? 2 : 1;
-    // (its program's compile started now, not on the frame that first wants it)
-    if (db) this.morphProgram(gl);
-    return true;
-  }
-
-  private freeSky(gl: WebGLRenderingContext): void {
-    for (let i = 0; i < 4; i++) {
-      if (this.skyFbo[i]) gl.deleteFramebuffer(this.skyFbo[i]);
-      if (this.skyTex[i]) gl.deleteTexture(this.skyTex[i]);
-      if (this.skyFlow[i]) gl.deleteTexture(this.skyFlow[i]);
-      if (this.skyMorph[i]) gl.deleteTexture(this.skyMorph[i]);
-      if (this.skyMorphFbo[i]) gl.deleteFramebuffer(this.skyMorphFbo[i]);
-      this.skyFbo[i] = null;
-      this.skyTex[i] = null;
-      this.skyFlow[i] = null;
-      this.skyMorph[i] = null;
-      this.skyMorphFbo[i] = null;
-    }
-    this.skySize = [0, 0];
-  }
+  // The cache's targets are a SkyCacheGfx generation (see skycache-gfx.ts):
+  // ensureSkyGfx stages a replacement beside the live one on a size change,
+  // drawCached commits (releases the old generation) at the end of the frame,
+  // and dispose()/turnSkyOff() call disposeSkyGfx.
 
 
   /**
@@ -2065,7 +2105,7 @@ export class AtmosphereRenderer {
       if (this.turrets) gl.deleteTexture(this.turrets);
       this.freeProbe(gl);
       this.freeClouds(gl);
-      this.freeSky(gl);
+      this.disposeSkyGfx(gl);
       if (this.morph) gl.deleteProgram(this.morph.program);
       if (this.morphLink) gl.deleteProgram(this.morphLink);
       for (const p of this.pending) this.timer?.deleteQueryEXT(p.q);

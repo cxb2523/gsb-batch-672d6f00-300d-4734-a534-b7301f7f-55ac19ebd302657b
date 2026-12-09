@@ -5,7 +5,7 @@ import { build } from 'esbuild';
 import { chromium } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { relative, resolve } from 'node:path';
+import { relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
@@ -42,7 +42,8 @@ async function bundle(name, baseline) {
     format: 'iife', globalName: name, target: 'es2022',
     plugins: baseline ? [{ name: 'git-baseline', setup(b) {
       b.onLoad({ filter: /\.ts$/ }, ({ path }) => ({
-        contents: git('show', `${revision}:${relative(root, path)}`), loader: 'ts',
+        // git's tree paths use forward slashes even on Windows
+        contents: git('show', `${revision}:${relative(root, path).split(sep).join('/')}`), loader: 'ts',
         resolveDir: resolve(path, '..'),
       }));
     } }] : [],
@@ -79,8 +80,13 @@ if (values.hero) {
 const chosen = values.scenes ? suite.filter(s => values.scenes.split(',').includes(s.name)) : suite;
 if (!chosen.length) throw new Error('No scenes selected');
 
+// The benchmark is run on the machine with the GPU these skies are drawn on;
+// ANGLE's backend flag is platform-specific (metal on macOS, d3d11 on
+// Windows, gl on Linux). A wrong backend falls back to the software Basic
+// Render Driver, where the largest shaders fail or stall.
+const angleBackend = process.platform === 'darwin' ? 'metal' : process.platform === 'win32' ? 'd3d11' : 'gl';
 const browser = await chromium.launch({ channel: 'chrome', args: [
-  '--use-angle=metal', '--ignore-gpu-blocklist', '--enable-webgl',
+  `--use-angle=${angleBackend}`, '--ignore-gpu-blocklist', '--enable-webgl',
 ] });
 const report = {
   revision, candidateBundleSha256: createHash('sha256').update(after).digest('hex'),

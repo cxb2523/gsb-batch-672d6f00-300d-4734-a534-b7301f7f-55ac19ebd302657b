@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **The sky cache's rebuild now has a complete create–swap–release lifecycle.** A change of the maps' size or precision (a window resize, a pixel-ratio switch, an adaptive-resolution step) used to tear the cache's targets down before the replacement existed: `skyTargets()` deleted every slot's textures and framebuffers first and rebuilt in place, so the frame that rebuilt the cache had no clean handoff from the picture already on screen (a cleared buffer could present as a black frame, and a failed mid-rebuild allocation left the cache half-initialized). The cache's GPU targets are now a `SkyCacheGfx` generation: a resize allocates the new generation beside the live one, builds and composites the new frame from it, and only then disposes the previous generation. Every rendered frame samples live targets (no use-after-delete), the live cache memory is one set after each frame (at most the brief two-generation overlap of the handoff), and 50 consecutive resize cycles return every texture and framebuffer at dispose with no linear growth. An allocation or framebuffer failure still switches every frame to the pixel-identical direct draw and leaves no cache objects behind; the cache can recover after such a failure through the new runtime toggle.
+- **A resized canvas with the cache running is repainted in the resize call**, not left to the fps-capped loop's next tick, so the buffer a size change cleared is filled before the compositor presents it.
+- **`AtmosphereRenderer.skyCache` and `Atmosphere.skyCache` are now writable**, so the cache can be switched on and off at run time (releasing all cache targets and the morph program on switch-off, warming a fresh soft-map cache on switch-on) without reconstructing the renderer.
+
 ## 0.15.0 — 2026-11-20
 
 - Added optional world-space scenery: a lighthouse with a rotating beacon, two independently placed lights with water reflections, and two cloud banks with fixed centers.

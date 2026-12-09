@@ -437,6 +437,19 @@ export class Atmosphere {
    * then being drawn directly.
    */
   get skyCache(): boolean { return this.renderer.skyCache; }
+  /**
+   * Switch the sky cache on or off at run time (the option is normally given
+   * at construction). Turning it off releases the cache's GPU targets and the
+   * next frame is drawn straight; turning it on warms a fresh cache from its
+   * soft map. A still sky is redrawn at once; a running loop picks the change
+   * up on its next tick.
+   */
+  set skyCache(on: boolean) {
+    this.renderer.skyCache = on;
+    this.renderer.prepare(this.target, this.cam);
+    this.checkSettled();
+    if (this.wantRunning && !this.raf) this.draw(performance.now());
+  }
 
   /** the crepuscular rays' strength in effect — see {@link AtmosphereOptions.rays} */
   get rays(): number { return this.renderer.rays; }
@@ -573,8 +586,15 @@ export class Atmosphere {
   resize(): void {
     const { width, height } = this.canvas;
     this.applySize();
+    const changed = this.canvas.width !== width || this.canvas.height !== height;
     // a new size has cleared the canvas, and a still frame has no next tick
-    if (this.canvas.width !== width || this.canvas.height !== height) this.redrawStill();
+    if (changed) this.redrawStill();
+    // A running loop is capped to its fps and its next tick can be a frame
+    // interval away; with the cache on, the size change rebuilds the cache
+    // generation inside this draw (the old generation stays up until the new
+    // frame is ready), so repaint now and never let the cleared buffer reach
+    // the compositor as a black frame.
+    if (changed && this.raf && this.renderer.skyCache) this.draw(performance.now());
   }
 
   private applySize(): void {
