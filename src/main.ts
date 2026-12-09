@@ -110,6 +110,11 @@ async function main(): Promise<void> {
     renderer.render(scene, camera);
     stats.frame(dtMs, renderer.info.render.triangles, state.preset, params.paused);
   });
+
+  // Dev-only test hook; stripped from production builds.
+  if (import.meta.env.DEV) {
+    (window as unknown as { __oceanTest?: unknown }).__oceanTest = { sim, params, state };
+  }
 }
 
 main().catch((err: unknown) => {
