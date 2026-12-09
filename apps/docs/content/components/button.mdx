@@ -1,0 +1,55 @@
+---
+title: Button
+description: Compare Ceramic button variants and sizes.
+---
+
+<ComponentExample name="button-primary" title="Primary" />
+
+<ComponentExample name="button-secondary" title="Secondary" />
+
+<ComponentExample name="button-ghost" title="Ghost" />
+
+<ComponentExample name="button-destructive" title="Destructive" />
+
+<ComponentExample name="button-icon" title="Icon button" />
+
+<ComponentExample name="button-icon-rounded" title="Rounded icon button" />
+
+<ComponentExample name="button-with-icon" title="With icon" />
+
+<ComponentExample name="button-sizes" title="Sizes" />
+
+<ComponentExample name="button-icon-sizes" title="Icon sizes" />
+
+<ComponentExample name="button-toggle" title="Toggle" />
+
+<ComponentExample name="button-loading" title="Loading" />
+
+<ComponentExample name="button-disabled" title="Disabled" />
+
+<h2 id="installation">Installation</h2>
+
+Add Button to your React 19 project with the shadcn CLI.
+
+<InstallCommand item="button" />
+
+## Usage
+
+Choose a visual style with `variant` and a size with `size`. Button uses the `"secondary"` variant and `"default"` size when omitted. Give icon-only buttons an accessible label.
+
+To place related actions side by side, use [Button Group](/components/button-group/).
+
+Wrap your app in an `OynProvider` once. With the default shadcn UI alias:
+
+```tsx
+import { OynProvider } from "@oyn/react";
+import { Button } from "@/components/ui/oyn/button";
+
+export function App() {
+  return (
+    <OynProvider>
+      <Button>Continue</Button>
+    </OynProvider>
+  );
+}
+```

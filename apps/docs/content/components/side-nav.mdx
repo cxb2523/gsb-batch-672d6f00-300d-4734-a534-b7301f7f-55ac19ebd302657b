@@ -1,0 +1,22 @@
+---
+title: Side Nav
+description: Navigate between pages with icon and text links and a sliding Ceramic highlight.
+---
+
+<ComponentExample name="side-nav" />
+
+<ComponentExample name="side-nav-high-contrast" title="High contrast selection" />
+
+<ComponentExample name="side-nav-loading" title="With loading state" />
+
+## Installation
+
+<InstallCommand item="side-nav" />
+
+## Usage
+
+Place `SideNavItem` links directly inside `SideNav`. Give each link an `href`, an `icon` and a text label. Use `currentHref` when your router owns the current page, or `defaultHref` for an initial selection.
+
+The selected link uses the Secondary Button surface. Set `selectionVariant="primary"` for higher contrast.
+
+Links follow their native destinations by default. Supply `onNavigate` to handle navigation in your app. Returning a Promise lights the destination until it settles. With `defaultHref`, the selection moves when the latest request succeeds. A rejected request clears the light and keeps the current page selected.

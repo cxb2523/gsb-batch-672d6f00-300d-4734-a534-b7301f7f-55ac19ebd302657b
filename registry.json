@@ -1,0 +1,186 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry.json",
+  "name": "oyn",
+  "homepage": "https://oyn.dev",
+  "items": [
+    {
+      "name": "button",
+      "type": "registry:ui",
+      "title": "Ceramic Button",
+      "dependencies": [
+        "@oyn/core@0.0.0",
+        "@oyn/materials@0.0.0",
+        "@oyn/react@0.0.0",
+        "@ui-sdk/react@0.1.0-beta.17",
+        "@ui-sdk/core@0.1.0-beta.17"
+      ],
+      "files": [
+        {
+          "path": "registry/ceramic/button.tsx",
+          "type": "registry:ui",
+          "target": "@ui/oyn/button.tsx"
+        },
+        {
+          "path": "registry/ceramic/button.css",
+          "type": "registry:ui",
+          "target": "@ui/oyn/button.css"
+        },
+        {
+          "path": "registry/ceramic/ceramic-control.ts",
+          "type": "registry:ui",
+          "target": "@ui/oyn/ceramic-control.ts"
+        },
+        {
+          "path": "registry/ceramic/animated-elevation.ts",
+          "type": "registry:ui",
+          "target": "@ui/oyn/animated-elevation.ts"
+        },
+        {
+          "path": "registry/ceramic/control-motion.ts",
+          "type": "registry:ui",
+          "target": "@ui/oyn/control-motion.ts"
+        },
+        {
+          "path": "registry/ceramic/button-preset.ts",
+          "type": "registry:ui",
+          "target": "@ui/oyn/button-preset.ts"
+        },
+        {
+          "path": "registry/ceramic/use-button-preset.ts",
+          "type": "registry:ui",
+          "target": "@ui/oyn/use-button-preset.ts"
+        },
+        {
+          "path": "registry/ceramic/button-group-context.ts",
+          "type": "registry:ui",
+          "target": "@ui/oyn/button-group-context.ts"
+        }
+      ],
+      "registryDependencies": [
+        "https://oyn.dev/r/colors.json"
+      ]
+    },
+    {
+      "name": "button-group",
+      "type": "registry:ui",
+      "title": "Ceramic Button Group",
+      "registryDependencies": [
+        "https://oyn.dev/r/button.json"
+      ],
+      "files": [
+        {
+          "path": "registry/ceramic/button-group.tsx",
+          "type": "registry:ui",
+          "target": "@ui/oyn/button-group.tsx"
+        },
+        {
+          "path": "registry/ceramic/button-group.css",
+          "type": "registry:ui",
+          "target": "@ui/oyn/button-group.css"
+        }
+      ]
+    },
+    {
+      "name": "card",
+      "type": "registry:ui",
+      "title": "Ceramic Card",
+      "dependencies": [
+        "@oyn/react@0.0.0"
+      ],
+      "files": [
+        {
+          "path": "registry/ceramic/card.tsx",
+          "type": "registry:ui",
+          "target": "@ui/oyn/card.tsx"
+        },
+        {
+          "path": "registry/ceramic/card.css",
+          "type": "registry:ui",
+          "target": "@ui/oyn/card.css"
+        },
+        {
+          "path": "registry/ceramic/card-preset.ts",
+          "type": "registry:ui",
+          "target": "@ui/oyn/card-preset.ts"
+        },
+        {
+          "path": "registry/ceramic/use-host-ref.ts",
+          "type": "registry:ui",
+          "target": "@ui/oyn/use-host-ref.ts"
+        }
+      ],
+      "registryDependencies": [
+        "https://oyn.dev/r/colors.json"
+      ]
+    },
+    {
+      "name": "tabs",
+      "type": "registry:ui",
+      "title": "Ceramic Tabs",
+      "dependencies": [
+        "@oyn/core@0.0.0",
+        "@oyn/materials@0.0.0",
+        "@oyn/react@0.0.0",
+        "@ui-sdk/react@0.1.0-beta.17",
+        "@ui-sdk/core@0.1.0-beta.17"
+      ],
+      "files": [
+        {
+          "path": "registry/ceramic/tabs.tsx",
+          "type": "registry:ui",
+          "target": "@ui/oyn/tabs.tsx"
+        },
+        {
+          "path": "registry/ceramic/use-selection-track.ts",
+          "type": "registry:ui",
+          "target": "@ui/oyn/use-selection-track.ts"
+        },
+        {
+          "path": "registry/ceramic/tabs.css",
+          "type": "registry:ui",
+          "target": "@ui/oyn/tabs.css"
+        },
+        {
+          "path": "registry/ceramic/use-host-ref.ts",
+          "type": "registry:ui",
+          "target": "@ui/oyn/use-host-ref.ts"
+        }
+      ],
+      "registryDependencies": [
+        "https://oyn.dev/r/button.json"
+      ]
+    },
+    {
+      "name": "side-nav",
+      "type": "registry:ui",
+      "title": "Ceramic Side Nav",
+      "registryDependencies": [
+        "https://oyn.dev/r/button.json"
+      ],
+      "files": [
+        {
+          "path": "registry/ceramic/side-nav.tsx",
+          "type": "registry:ui",
+          "target": "@ui/oyn/side-nav.tsx"
+        },
+        {
+          "path": "registry/ceramic/side-nav.css",
+          "type": "registry:ui",
+          "target": "@ui/oyn/side-nav.css"
+        }
+      ]
+    },
+    {
+      "name": "colors",
+      "type": "registry:file",
+      "title": "OYN neutral colors",
+      "files": [
+        {
+          "path": "registry/ceramic/colors.css",
+          "type": "registry:file",
+          "target": "@ui/oyn/colors.css"
+        }
+      ]
+    }
+  ]
+}

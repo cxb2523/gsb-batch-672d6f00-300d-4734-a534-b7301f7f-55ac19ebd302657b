@@ -1,0 +1,57 @@
+      <section class="housing" aria-label="Field recorder">
+        <i class="cast" aria-hidden="true"></i>
+        <div class="deck metal">
+          <i class="plate-face" aria-hidden="true"></i>
+          <div class="bearing">
+            <div class="rotor" aria-hidden="true"></div>
+            <input
+              type="range"
+              min="0"
+              max="360"
+              step="0.1"
+              value="0"
+              aria-label="Playback position"
+            />
+          </div>
+        </div>
+        <div class="panel metal">
+          <i class="plate-face" aria-hidden="true"></i>
+          <output class="display" aria-live="off"
+            ><span class="info"
+              ><strong id="take">TAKE 01</strong
+              ><small id="elapsed">0:00.0</small></span></output>
+          <div class="bed" role="group" aria-label="Recorder keys">
+            <button class="key cue" aria-label="Take 1">01</button
+            ><button class="key cue" aria-label="Take 2">02</button
+            ><button class="key cue" aria-label="Take 3">03</button
+            ><button class="key cue" aria-label="Take 4">04</button>
+            <button class="key rec" aria-label="Record" aria-pressed="false">
+              <i class="red-dot"></i>
+            </button>
+            <button class="key paddle" aria-label="Play">
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M2 1.7 14 8 2 14.3Z" />
+              </svg>
+            </button>
+            <button class="key paddle" aria-label="Stop">
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M3 3h10v10H3z" />
+              </svg>
+            </button>
+          </div>
+          <label class="loop"
+            ><span>Loop</span><input type="checkbox" role="switch" checked /><i
+              class="track"
+              ><b class="thumb"></b></i
+          ></label>
+        </div>
+      </section>
+      <div class="inspection">
+        <svg class="leader" aria-hidden="true"><path pathLength="1"></path></svg>
+        <div class="annotation" aria-live="polite"></div>
+        <p class="home-prose">And what’s more, this is HTML. <span class="brand-name">oyn</span> uses WebGPU only for rendering.
+          <label class="mode"><span class="when-on">Turn it off</span><span class="when-off">Turn it back on</span>
+            <input type="checkbox" role="switch" aria-label="Material layer" checked /><span class="mode-track" aria-hidden="true"><i class="mode-thumb"></i></span></label>
+          <span class="when-on">to see the HTML that drives interaction and layout.</span><span class="when-off">to restore the materials. (We added a border so you can see each part.)</span>
+        </p>
+      </div>

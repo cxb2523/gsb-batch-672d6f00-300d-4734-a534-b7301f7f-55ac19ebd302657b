@@ -1,0 +1,10 @@
+@import "@fontsource-variable/outfit";
+@import "@fontsource/ibm-plex-mono/latin-300.css";
+
+:root {
+  --oyn-sans: "Outfit Variable", sans-serif;
+  --oyn-mono: "IBM Plex Mono", monospace;
+}
+
+:root { --oyn-copy-weight: 300; font-weight: var(--oyn-copy-weight); }
+.brand-name { font-weight: 500; }

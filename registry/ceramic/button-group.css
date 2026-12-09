@@ -1,0 +1,52 @@
+@layer oyn {
+  [data-oyn-button-group] {
+    display: inline-flex;
+    align-items: stretch;
+  }
+  [data-oyn-button-group="vertical"] {
+    flex-direction: column;
+    --oyn-ceramic-join-axis: y;
+  }
+  [data-oyn-button-group="horizontal"] {
+    --oyn-ceramic-join-axis: x;
+  }
+  [data-oyn-button-group="horizontal"][data-oyn-slide] {
+    touch-action: pan-y pinch-zoom;
+  }
+  [data-oyn-button-group="vertical"][data-oyn-slide] {
+    touch-action: pan-x pinch-zoom;
+  }
+  [data-oyn-button-group] > [data-oyn-button] {
+    --oyn-ceramic-join-start: 0;
+    --oyn-ceramic-join-end: 0;
+    --group-start-radius: calc(
+      var(--oyn-surface-radius) * (1 - var(--oyn-ceramic-join-start))
+    );
+    --group-end-radius: calc(
+      var(--oyn-surface-radius) * (1 - var(--oyn-ceramic-join-end))
+    );
+    border-start-start-radius: var(--group-start-radius);
+    border-end-start-radius: var(--group-start-radius);
+    border-start-end-radius: var(--group-end-radius);
+    border-end-end-radius: var(--group-end-radius);
+    block-size: auto;
+  }
+  [data-oyn-button-group="vertical"] > [data-oyn-button] {
+    border-start-end-radius: var(--group-start-radius);
+    border-end-start-radius: var(--group-end-radius);
+  }
+  [data-oyn-button-group]
+    > :nth-child(n + 2 of [data-oyn-button]:not([hidden])) {
+    --oyn-ceramic-join-start: 1;
+  }
+  [data-oyn-button-group]
+    > :nth-last-child(n + 2 of [data-oyn-button]:not([hidden])) {
+    --oyn-ceramic-join-end: 1;
+  }
+  [data-oyn-button-group] > [data-oyn-button][hidden] {
+    display: none;
+  }
+  [data-oyn-button-group] > [data-oyn-button]:focus-visible {
+    z-index: 1;
+  }
+}

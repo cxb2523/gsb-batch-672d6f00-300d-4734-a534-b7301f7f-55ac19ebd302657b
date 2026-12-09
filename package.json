@@ -1,0 +1,36 @@
+{
+  "name": "oyn-workspace",
+  "version": "0.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build:site": "npm run build && npm run build --workspace=@oyn/docs",
+    "dev": "npm run build && npm run dev --workspace=@oyn/docs",
+    "build": "npm run build --workspace=@oyn/core --workspace=@oyn/materials --workspace=@oyn/react && npm run check:architecture",
+    "test": "npm run build && node tests/material-core.mjs && node tests/ceramic-elevation.mjs && node tests/ceramic-light.mjs && node tests/package-entrypoints.mjs && node tests/machined-materials.mjs",
+    "test:browser": "npm run build:site && node tests/material-lifecycle.mjs && node tests/ceramic-policy.mjs && node tests/site-pointer.mjs && node tests/lab.mjs",
+    "check:architecture": "node tools/check-architecture.mjs",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "dev:lab": "npm run dev --workspace=@oyn/lab"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "@webgpu/types": "^0.1.74",
+    "playwright": "1.61.1",
+    "prettier": "3.10.1",
+    "typescript": "^5.9.0",
+    "vite": "^7.2.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "workspaces": [
+    "packages/core",
+    "packages/materials",
+    "packages/react",
+    "apps/docs",
+    "apps/lab"
+  ]
+}

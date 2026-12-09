@@ -1,0 +1,43 @@
+node_modules/
+dist/
+test-results/
+.DS_Store
+
+# Local caches, reports and credentials
+.vite/
+.cache/
+coverage/
+playwright-report/
+*.tsbuildinfo
+*.log
+.env
+.env.*
+!.env.example
+
+# Local design studies, proof sheets, and launch exports.
+/concepts/
+/docs/
+/launch/
+artifacts/
+recordings/
+screenshots/
+*.mp4
+*.m4v
+*.mov
+*.webm
+
+# Keep editor preferences, local archives and internal working notes off GitHub.
+/.vscode/
+/archive/
+/AGENTS.md
+/HANDOFF.md
+
+# Next.js documentation workspace build output
+/apps/docs/.next/
+/apps/docs/out/
+/apps/docs/.source/
+/apps/docs/next-env.d.ts
+
+/packages/*/LICENSE
+
+/apps/lab/

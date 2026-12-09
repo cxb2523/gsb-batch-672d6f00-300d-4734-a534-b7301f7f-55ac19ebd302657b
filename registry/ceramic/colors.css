@@ -1,0 +1,30 @@
+/* Tailwind CSS v4.3.5 neutral palette (MIT). */
+@layer oyn {
+  :root {
+    color-scheme: light dark;
+    --oyn-black: #000000;
+    --oyn-white: #ffffff;
+    --oyn-neutral-50: oklch(98.5% 0 none);
+    --oyn-neutral-100: oklch(97% 0 none);
+    --oyn-neutral-200: oklch(92.2% 0 none);
+    --oyn-neutral-300: oklch(87% 0 none);
+    --oyn-neutral-400: oklch(70.8% 0 none);
+    --oyn-neutral-500: oklch(55.6% 0 none);
+    --oyn-neutral-600: oklch(43.9% 0 none);
+    --oyn-neutral-700: oklch(37.1% 0 none);
+    --oyn-neutral-800: oklch(26.9% 0 none);
+    --oyn-neutral-900: oklch(20.5% 0 none);
+    --oyn-neutral-950: oklch(14.5% 0 none);
+
+    --oyn-ceramic-white: #f0f0f0;
+    --oyn-ceramic-black: #000000;
+
+    --oyn-primary-dark: #efefef;
+    --oyn-primary: light-dark(var(--oyn-black), var(--oyn-primary-dark));
+    --oyn-secondary: light-dark(
+      var(--oyn-ceramic-white),
+      var(--oyn-neutral-900)
+    );
+    --oyn-destructive: light-dark(#af2838, #c13749);
+  }
+}

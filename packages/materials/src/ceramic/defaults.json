@@ -1,0 +1,23 @@
+{
+  "elevation": 8,
+  "elevationBrightness": 0.008,
+  "shadowLightHeight": 256,
+  "shadowLightSize": 256,
+  "shadowStrength": 0.1,
+  "contactShadowStrength": 0.02,
+  "raisedDirectionalShading": 0.5,
+  "recessedDirectionalShading": 4,
+  "rim": 6,
+  "lightZ": 64,
+  "roomLightStrength": 1,
+  "darkFrost": 0.2,
+  "frostSpread": 0.5,
+  "pointerGlowStrength": 1.5,
+  "shadowDistanceLimit": 640,
+  "insetWallWidth": 12,
+  "hoverKeyLightScale": 1,
+  "coreRadius": 4,
+  "mainDiffuserRadius": 32,
+  "sideDiffuserRadius": 128,
+  "sideLightHeight": 4
+}

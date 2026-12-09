@@ -1,0 +1,22 @@
+---
+title: Button Group
+description: Join related actions into one Ceramic surface. Each button lifts and presses independently.
+---
+
+<ComponentExample name="button-group" title="Horizontal" />
+
+<ComponentExample name="button-group-vertical" title="Vertical" />
+
+<ComponentExample name="button-group-sizes" title="Sizes" />
+
+The horizontal and vertical examples above use the default size.
+
+## Installation
+
+<InstallCommand item="button-group" />
+
+## Usage
+
+Place related buttons directly inside `ButtonGroup` and give the group a name with `aria-label` or `aria-labelledby`. Each button uses the same hover and press settings as a standalone Button of its variant. Press Tab to move between enabled buttons.
+
+Use `orientation="vertical"` to stack the buttons. Set `size` or `disabled` on the group to apply it to every button. An individual button can specify its own size or disable its own action.

@@ -1,0 +1,9 @@
+@layer oyn {
+  [data-oyn-card] {
+    --oyn-surface-color: light-dark(var(--oyn-ceramic-white), var(--oyn-ceramic-black));
+    box-sizing: border-box;
+    border-radius: var(--oyn-radius, 24px);
+    background-color: var(--oyn-surface-color);
+    padding: 24px;
+  }
+}

@@ -1,0 +1,228 @@
+import assert from "node:assert/strict";
+import { createServer } from "vite";
+import { existsSync } from "node:fs";
+import preset from "../registry/ceramic/button-preset.ts";
+import { readFile } from "node:fs/promises";
+import { chromium } from "playwright";
+
+if (!existsSync(new URL("../apps/lab/package.json", import.meta.url))) {
+  console.log("Skipping Surface Lab checks (local app is absent).");
+  process.exit(0);
+}
+
+const server = await createServer({ root: "apps/lab", server: { port: 5198, strictPort: false } });
+let browser;
+try {
+  await server.listen();
+  const [url] = server.resolvedUrls.local;
+  browser = await chromium.launch({ headless: true, channel: "chrome" });
+  const lab = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: "reduce" });
+  const { background: savedColor } = JSON.parse(await readFile(new URL("../apps/lab/page-defaults.json", import.meta.url), "utf8"));
+  const expectedColor = scheme => savedColor[scheme] ?? (scheme === "light" ? "#efefef" : "#0a0a0a");
+  const waitForBackground = async color => {
+    await lab.waitForFunction(expected => {
+      const probe = document.createElement("span");
+      probe.style.backgroundColor = expected;
+      document.body.append(probe);
+      const match = getComputedStyle(document.documentElement).backgroundColor === getComputedStyle(probe).backgroundColor;
+      probe.remove();
+      return match;
+    }, color);
+  };
+  await lab.goto(url);
+  for (const scheme of ["dark", "light"]) {
+    await lab.emulateMedia({ colorScheme: scheme });
+    await waitForBackground(expectedColor(scheme));
+  }
+  const background = lab.getByRole("textbox", { name: "Page background HEX" });
+  await background.fill("abc");
+  await background.press("Enter");
+  await lab.getByRole("tab", { name: "Dark" }).click();
+  await waitForBackground(expectedColor("dark"));
+  await background.fill("123");
+  await background.press("Enter");
+  await lab.reload();
+  await waitForBackground("#112233");
+  await lab.getByRole("tab", { name: "Light" }).click();
+  await waitForBackground("#aabbcc");
+  assert.equal(await background.inputValue(), "#aabbcc");
+  await lab.getByRole("button", { name: "Reset Lab" }).click();
+  await waitForBackground(expectedColor("light"));
+  const board = lab.getByRole("region", { name: "Surface samples" });
+  const icons = board.getByRole("group", { name: "Round icon buttons" }).getByRole("button");
+  await icons.last().click();
+  await lab.getByRole("img", { name: /Horizontal center section of Star · icon-lg/ }).waitFor();
+  const tuning = lab.getByRole("complementary", { name: "Surface tuning" });
+  const cards = board.getByRole("article");
+  assert.equal(await cards.count(), 2);
+  const quantity = cards.first();
+  await quantity.locator(":scope > [data-oyn-layer] canvas").waitFor();
+  assert.equal(await quantity.getByRole("button").count(), 2);
+  await quantity.getByRole("button", { name: "Increase quantity" }).click();
+  assert.equal(await quantity.locator("output").textContent(), "2");
+  assert.equal(await cards.last().locator("output").textContent(), "1");
+  await quantity.getByRole("button", { name: "Decrease quantity" }).click();
+  assert.equal(await quantity.locator("output").textContent(), "1");
+  const surfacePalette = lab.getByRole("group", { name: "Surface", exact: true });
+  await surfacePalette.getByRole("button", { name: "White" }).click();
+  const material = JSON.parse(await readFile(new URL("../packages/materials/src/ceramic/defaults.json", import.meta.url), "utf8"));
+  const { variants: overrides, defaults: heights } = preset;
+  assert.equal(await lab.getByLabel("Custom surface color").inputValue(), await lab.evaluate(() => {
+    const ctx = document.createElement("canvas").getContext("2d");
+    ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--oyn-ceramic-white").trim();
+    return ctx.fillStyle;
+  }));
+  assert.deepEqual(await tuning.locator("summary").allTextContents(), ["Surface colors", "Lighting", "Raised surfaces", "Recessed surfaces", "Button heights"]);
+  assert.equal(await tuning.locator("details[open]").count(), 0);
+  const sliders = tuning.getByRole("slider", { includeHidden: true });
+  const surfaceKeys = Object.keys(material).filter(key => key !== "elevation");
+  assert.equal(await sliders.count(), surfaceKeys.length + Object.keys(heights).length);
+  for (const key of surfaceKeys) {
+    const field = tuning.locator('.tuner-field').filter({ has: lab.getByText(key, { exact: true }) });
+    assert.equal(await field.locator('input[type="range"]').getAttribute("aria-label"), key);
+    assert.equal(await field.locator('input[type="number"]').getAttribute("aria-label"), key);
+  }
+  const raisedSection = tuning.locator("details").filter({ has: lab.getByText("Raised surfaces", { exact: true }) });
+  const recess = tuning.locator("details").filter({ has: lab.getByText("Recessed surfaces", { exact: true }) });
+  await raisedSection.locator("summary").click();
+  const raised = { name: "raisedDirectionalShading", exact: true };
+  const recessed = { name: "recessedDirectionalShading", exact: true };
+  const raisedInput = raisedSection.getByRole("spinbutton", raised);
+  assert.equal(Number(await raisedInput.inputValue()), material.raisedDirectionalShading);
+  await raisedInput.fill("0.25");
+  await raisedInput.press("Enter");
+  await recess.locator("summary").click();
+  const recessedInput = recess.getByRole("spinbutton", recessed);
+  assert.equal(Number(await recessedInput.inputValue()), material.recessedDirectionalShading);
+  await recessedInput.fill("2.5");
+  await recessedInput.press("Enter");
+  assert.equal(await raisedSection.getByRole("slider", raised).inputValue(), "0.25");
+  assert.equal(await recess.getByRole("slider", recessed).inputValue(), "2.5");
+  await tuning.getByText("Surface colors", { exact: true }).click();
+  for (const [name, color] of [["White", "#d6e0cf"], ["Black", "#20282d"]]) {
+    await surfacePalette.getByRole("button", { name }).click();
+    await tuning.getByLabel(name + " surface", { exact: true }).fill(color);
+    assert.equal(await lab.getByLabel("Custom surface color").inputValue(), color);
+  }
+  const blackHex = tuning.getByRole("textbox", { name: "Black surface HEX" });
+  await blackHex.fill("3aF");
+  await blackHex.press("Enter");
+  assert.equal(await blackHex.inputValue(), "#33aaff");
+  assert.equal(await lab.getByLabel("Custom surface color").inputValue(), "#33aaff");
+  await blackHex.fill("#xx");
+  await blackHex.press("Enter");
+  assert.equal(await blackHex.getAttribute("aria-invalid"), "true");
+  assert.equal(await tuning.getByLabel("Black surface", { exact: true }).inputValue(), "#33aaff");
+  await tuning.getByText("Button heights", { exact: true }).click();
+  const pressInput = lab.getByRole("spinbutton", { name: "Pressed height (px)", exact: true });
+  await pressInput.fill("6.375");
+  assert.equal(await lab.getByRole("slider", { name: "Pressed height (px)", exact: true }).inputValue(), "6.375");
+  await pressInput.press("Enter");
+  await lab.getByRole("link", { name: "SC Check" }).click();
+  await lab.getByRole("heading", { name: "SC Check" }).waitFor();
+  await lab.getByRole("link", { name: "Surface Lab" }).click();
+  await tuning.getByText("Button heights", { exact: true }).click();
+  assert.equal(await pressInput.inputValue(), "6.375");
+  assert.equal(await lab.getByLabel("Custom surface color").inputValue(), "#33aaff");
+  await lab.getByRole("link", { name: "Component Lab" }).click();
+  const shades = lab.getByRole("combobox", { name: "Background shade" });
+  await shades.selectOption({ label: "Neutral 300" });
+  await waitForBackground("var(--oyn-neutral-300)");
+  await lab.getByRole("tab", { name: "Dark" }).click();
+  await waitForBackground(expectedColor("dark"));
+  await lab.getByRole("tab", { name: "Light" }).click();
+  await waitForBackground("var(--oyn-neutral-300)");
+  const previews = lab.getByRole("region", { name: "Button previews" });
+  const variant = lab.getByLabel("Variant", { exact: true });
+  const travel = lab.getByRole("spinbutton", { name: "Pressed height (px)" });
+  await previews.getByRole("button", { name: "Primary" }).waitFor();
+  assert.equal(await previews.getByRole("button").count(), 4);
+  const primaryTravel = await travel.inputValue();
+  const inherited = label => lab.getByRole("checkbox", { name: "Use default for " + label, exact: true });
+  const shadow = lab.getByRole("spinbutton", { name: "Cast shadow opacity" });
+  const defaultShadow = inherited("Cast shadow opacity");
+  await defaultShadow.check();
+  assert.equal(await shadow.isDisabled(), true);
+  assert.equal(await lab.getByRole("slider", { name: "Cast shadow opacity" }).isDisabled(), true);
+  assert.equal(Number(await shadow.inputValue()), material.shadowStrength);
+  await defaultShadow.uncheck();
+  await shadow.fill("0");
+  const payloads = [];
+  await lab.route("**/api/button-defaults/?variant=primary", async route => {
+    payloads.push(route.request().postDataJSON());
+    await route.fulfill({ status: 204 });
+  });
+  const save = lab.getByRole("button", { name: "Save as defaults" });
+  async function saveOverrides() {
+    const response = lab.waitForResponse(r => r.url().endsWith("?variant=primary"));
+    await save.click();
+    await response;
+    return payloads.at(-1);
+  }
+  assert.equal((await saveOverrides()).shadowStrength, 0);
+  await defaultShadow.check();
+  assert.equal(Object.hasOwn(await saveOverrides(), "shadowStrength"), false);
+  await inherited("Pressed height (px)").uncheck();
+  await travel.fill("15.75");
+  await previews.getByRole("button", { name: "Ghost", exact: true }).click();
+  assert.equal(await variant.inputValue(), "ghost");
+  assert.equal(Number(await travel.inputValue()), overrides.ghost.pressedHeight ?? heights.pressedHeight);
+  const ghostOffset = lab.getByRole("spinbutton", { name: "Hover height (px)", exact: true });
+  assert.equal(Number(await ghostOffset.inputValue()), overrides.ghost.hoverHeight ?? heights.hoverHeight);
+  const inheritOffset = inherited("Hover height (px)");
+  await inheritOffset.uncheck();
+  await ghostOffset.fill("-7");
+  await inheritOffset.check();
+  assert.equal(await ghostOffset.isDisabled(), true);
+  assert.equal(Number(await ghostOffset.inputValue()), heights.hoverHeight);
+  await lab.reload();
+  assert.equal(await variant.inputValue(), "ghost");
+  await variant.selectOption("primary");
+  assert.equal(await travel.inputValue(), "15.75");
+  await lab.getByRole("button", { name: "Reset variant" }).click();
+  assert.equal(await travel.inputValue(), primaryTravel);
+  const components = lab.getByRole("navigation", { name: "Components" });
+  await components.getByRole("link", { name: "Card" }).click();
+  assert.equal(await components.getByRole("link", { name: "Card" }).getAttribute("aria-current"), "page");
+  const cardsBoard = lab.getByRole("region", { name: "Card previews" });
+  const samples = cardsBoard.locator("[data-oyn-card]");
+  await samples.first().locator(":scope > [data-oyn-layer] canvas").waitFor();
+  const card = samples.first();
+  await card.getByRole("button", { name: "Count · 0" }).click();
+  await card.getByRole("button", { name: "Count · 1" }).waitFor();
+  const cardPanel = lab.getByRole("complementary", { name: "Card tuning" });
+  const cardHeight = cardPanel.getByRole("spinbutton", { name: "Resting elevation (px)" });
+  const originalHeight = await cardHeight.inputValue();
+  await cardPanel.getByRole("checkbox", { name: "Use default for Resting elevation (px)" }).uncheck();
+  await cardHeight.fill("-12");
+  await cardHeight.press("Enter");
+  await cardPanel.getByRole("button", { name: "Reset card" }).click();
+  assert.equal(await cardHeight.inputValue(), originalHeight);
+  const cardInherit = label => cardPanel.getByRole("checkbox", { name: "Use default for " + label, exact: true });
+  const reflections = cardPanel.getByRole("spinbutton", { name: "Pointer brightness", exact: true });
+  await cardInherit("Pointer brightness").uncheck();
+  await reflections.fill("0");
+  await reflections.press("Enter");
+  await cardInherit("Raised face contrast").uncheck();
+  const contrast = cardPanel.getByRole("spinbutton", { name: "Raised face contrast" });
+  for (const toggle of await cardPanel.getByRole("checkbox", { name: /^Use default for / }).all())
+    await toggle.check();
+  assert.equal(await reflections.isDisabled(), true);
+  assert.equal(await contrast.isDisabled(), true);
+  let savedCard;
+  await lab.route("**/api/button-defaults/?component=card", async route => {
+    savedCard = route.request().postDataJSON();
+    await route.fulfill({ status: 204 });
+  });
+  await cardPanel.getByRole("button", { name: "Save as defaults" }).click();
+  await cardPanel.getByText("Defaults saved.").waitFor();
+  assert.deepEqual(savedCard, {}, "Inherited card properties are omitted when saving");
+  await components.getByRole("link", { name: "Button" }).click();
+  await lab.getByRole("heading", { name: "Button tuning" }).waitFor();
+  console.log("PASS: Card controls, tuning and navigation.");
+  console.log("PASS: Component Lab variant selection, preview, draft restoration and reset.");
+  console.log("PASS: Surface Lab previews, tuning and draft restoration.");
+} finally {
+  await browser?.close();
+  await server.close();
+}

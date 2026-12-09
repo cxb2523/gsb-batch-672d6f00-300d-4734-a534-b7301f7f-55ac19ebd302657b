@@ -1,0 +1,106 @@
+@scope (.field-recorder) {
+.inspection {
+  display: none;
+}
+:scope.recorder-demo {
+  --recorder-gap: 4.5rem;
+  --recorder-max-width: 59.8rem;
+  width: min(81vw, 100%, var(--recorder-max-width));
+  margin: 0 auto 3rem;
+  padding-top: var(--recorder-gap);
+  position: relative;
+}
+:scope.recorder-demo .inspection {
+  display: grid;
+  justify-items: center;
+  padding-top: var(--recorder-gap);
+  gap: 0.65rem;
+}
+.mode { position: relative; white-space: nowrap; cursor: pointer; }
+.mode input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.mode-track { display: inline-block; vertical-align: middle; position: relative; width: 2.5rem; height: 1.45rem; border-radius: 1rem; pointer-events: none; }
+.mode-thumb { position: absolute; inset: 3px auto 3px 3px; aspect-ratio: 1; border-radius: 50%; }
+.mode-track:not([data-oyn-active]) { box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 35%, transparent); }
+.mode input:checked + .mode-track { background-color: var(--oyn-orange); }
+.mode-thumb { background-color: Canvas; }
+.mode input:checked + .mode-track .mode-thumb { transform: translateX(1.05rem); }
+.mode input:focus-visible + .mode-track { outline: 2px solid currentColor; outline-offset: 3px; }
+@media (prefers-reduced-motion: no-preference) { .mode-thumb { transition: transform 220ms ease-out; } }
+:scope:not([data-wire]) .when-off,
+:scope[data-wire] .when-on { display: none; }
+.annotation {
+  position: absolute;
+  right: 0;
+  top: calc(var(--recorder-gap) + 44.72cqw + .4rem);
+  display: grid;
+  gap: .15rem;
+  z-index: 3;
+  padding-inline-start: .65rem;
+  font: var(--oyn-copy-weight) 11px/1.35 var(--oyn-mono);
+  white-space: nowrap;
+  pointer-events: none;
+}
+.annotation:not(:empty) { border-inline-start: 2px solid #cb6235; }
+.annotation strong { font-size: 10px; letter-spacing: .07em; text-transform: uppercase; }
+.annotation code { font: inherit; opacity: .76; }
+.leader {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+  z-index: 2;
+}
+.leader path {
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1;
+  stroke-dasharray: 1;
+}
+:scope[data-wire]
+  :is(
+    .metal,
+    .bearing,
+    .display,
+    .bed,
+    .key,
+    .track,
+    .thumb
+  ) {
+  background: transparent;
+  box-shadow: none;
+  outline: 1px solid currentColor;
+  outline-offset: -1px;
+  color: inherit;
+}
+:scope[data-wire] .loop input:checked + .track {
+  background: transparent;
+}
+:scope[data-wire] .thumb::after,
+:scope[data-wire] .key::before {
+  display: none;
+}
+:scope[data-wire] .rotor { background: transparent; box-shadow: none; }
+:scope[data-wire] .cue[aria-pressed="true"] {
+  text-decoration: underline;
+  color: inherit;
+}
+:scope[data-wire] .key:focus-visible,
+:scope[data-wire] .bearing:has(:focus-visible),
+:scope[data-wire] .loop:has(:focus-visible) .track {
+  outline: 2px solid #bd602c;
+}
+:scope[data-wire] .display[data-oyn-active] {
+  color: #eee;
+}
+@media (min-width: 84rem) {
+  .annotation {
+    left: calc(100% + 1rem);
+    right: auto;
+    top: 31%;
+    bottom: auto;
+    width: max-content;
+  }
+}
+}
