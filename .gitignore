@@ -5,6 +5,7 @@ prebuilds
 test/fixtures/.DS_Store
 DS_Store
 test/dev/*
+test/output/
 .cache
 .npm
 .node_repl_history

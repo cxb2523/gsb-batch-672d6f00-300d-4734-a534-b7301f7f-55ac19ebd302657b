@@ -1902,8 +1902,8 @@ for (let i = 0; i < 10; i++) {
 const anim = new gd.GifAnim(frames[0], { loops: 0, delay: 10 });
 frames.slice(1).forEach((frame) => anim.add(frame, { delay: 10 }));
 
+// end() destroys the frame images once the animation is written
 await anim.end('./animation.gif');
-anim.frames.forEach((frame) => frame.destroy());
 ```
 
 ### gd.GifAnim#add(image, options)
@@ -1923,7 +1923,7 @@ anim.frames.forEach((frame) => frame.destroy());
 
 Adds a frame to the animation. The previous frame is passed to libgd, which then only stores the area that changed. Throws an `Error` when `image` is not a `gd.Image`, or when `gd.GifAnim#end()` has already been called.
 
-Do not destroy frames before the animation has ended. All frames, including the first one, are available as `anim.frames`.
+Do not destroy frames before the animation has ended. All frames, including the first one, are available as `anim.frames` until `end()` is called. Frames are appended in playback order, so the exported animation always plays them in the order in which they were added, each with its own `delay`, regardless of the order in which they were created.
 
 ### gd.GifAnim#end(path)
 
@@ -1937,7 +1937,7 @@ Do not destroy frames before the animation has ended. All frames, including the 
   - Resolves to `true` after writing the animation to `path`.
   - Resolves to a `Buffer` containing the animation when no `path` is given.
 
-Completes the animation. The `Promise` is rejected with an `Error` with the message `gd.GifAnim#end() already called` when called more than once, and `Unable to save animation` when the file cannot be written. The frames are not destroyed, call `destroy()` on each of them when done.
+Completes the animation. The `Promise` is rejected with an `Error` with the message `gd.GifAnim#end() already called` when called more than once, and `Unable to save animation` when the file cannot be written. Once `end()` settles (resolved or rejected), every frame image handed to the animation is destroyed with `gd.Image#destroy()` and the internal frame and buffer references are dropped, so the memory they occupied can be reclaimed. Do not reuse or destroy the frame images yourself after calling `end()`; `destroy()` is idempotent, so an extra call on an already released frame does not throw.
 
 ```javascript
 import gd from 'node-gd';
@@ -1951,11 +1951,13 @@ const anim = new gd.GifAnim(first, { loops: 0, delay: 50 });
 anim.add(second, { delay: 50 });
 
 const data = await anim.end();
-// data is a Buffer starting with 'GIF89a'
-
-first.destroy();
-second.destroy();
+// data is a Buffer starting with 'GIF89a';
+// first and second have been destroyed by end()
 ```
+
+### gd.GifAnim#releaseFrames()
+
+Destroys every frame image still held by the animation and empties `anim.frames` and the internal encoded buffers. This is called automatically when `end()` settles, so it normally does not have to be called directly; it is safe to call more than once.
 
 ### gd.Image#gifAnimBegin(globalColorMap, loops)
 

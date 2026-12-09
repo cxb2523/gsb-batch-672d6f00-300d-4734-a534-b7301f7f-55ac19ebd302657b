@@ -330,6 +330,11 @@ declare namespace gd {
     class GifAnim {
         constructor(image: gd.Image, options?: GifAnimOptions);
 
+        /**
+         * Frames in playback (append) order. The array is emptied when
+         * end() resolves or rejects, because the frame images are destroyed
+         * and released at that point.
+         */
         readonly frames: gd.Image[];
 
         readonly isEnded: boolean;
@@ -337,6 +342,9 @@ declare namespace gd {
         readonly lastIndex: number;
 
         add(image: gd.Image, options?: GifAnimFrameOptions): void;
+
+        /** Destroys the held frame images and drops all internal buffers. */
+        releaseFrames(): void;
 
         end(): Promise<Buffer>;
 
