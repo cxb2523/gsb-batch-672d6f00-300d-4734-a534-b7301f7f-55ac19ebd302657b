@@ -4,13 +4,28 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+// Windows cannot spawn npm.cmd directly (EINVAL without a shell); run the CLI
+// through the current Node executable instead.
+const npm =
+  process.platform === "win32"
+    ? [
+        process.execPath,
+        [
+          path.join(
+            path.dirname(process.execPath),
+            "node_modules/npm/bin/npm-cli.js",
+          ),
+        ],
+      ]
+    : ["npm", []];
+
 const temporary = await mkdtemp(path.join(tmpdir(), "oyn-package-"));
 try {
   function pack(directory) {
     const [packed] = JSON.parse(
       execFileSync(
-        "npm",
-        ["pack", directory, "--json", "--pack-destination", temporary],
+        npm[0],
+        [...npm[1], "pack", directory, "--json", "--pack-destination", temporary],
         { encoding: "utf8" },
       ),
     );
@@ -32,8 +47,8 @@ try {
       }),
     );
     execFileSync(
-      "npm",
-      ["install", "--offline", "--ignore-scripts", "--no-audit"],
+      npm[0],
+      [...npm[1], "install", "--offline", "--ignore-scripts", "--no-audit"],
       { cwd: temporary, encoding: "utf8" },
     );
   }

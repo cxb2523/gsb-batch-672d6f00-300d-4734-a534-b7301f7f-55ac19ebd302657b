@@ -96,6 +96,7 @@ function startEngine(
 ) {
   let renderer: Renderer | undefined,
     disposed = false,
+    drawing = false,
     raf = 0,
     layoutDirty = true,
     positionDirty = true;
@@ -104,6 +105,9 @@ function startEngine(
   const entries = new Map<HTMLElement, Entry>();
   const preference = matchMedia("(prefers-color-scheme: dark)");
   let colors = new WeakMap<HTMLElement, ReturnType<typeof readSurfaceColors>>();
+  // Identity-stable across cache resets: unchanged values keep their object,
+  // so bindings skip parameter writes and GPU uploads after a false alarm.
+  const known = new WeakMap<HTMLElement, ReturnType<typeof readSurfaceColors>>();
   function refreshColors() {
     colors = new WeakMap();
     invalidateLayout();
@@ -111,13 +115,24 @@ function startEngine(
   function readColors(element: HTMLElement) {
     let value = colors.get(element);
     if (!value) {
-      value = readSurfaceColors(element, preference.matches);
+      const next = readSurfaceColors(element, preference.matches);
+      const previous = known.get(element);
+      value =
+        previous &&
+        previous.scheme === next.scheme &&
+        previous.rgba.every((channel, i) => channel === next.rgba[i])
+          ? previous
+          : next;
+      known.set(element, value);
       colors.set(element, value);
     }
     return value;
   }
   function invalidate() {
-    if (!disposed && renderer && !raf) raf = requestAnimationFrame(draw);
+    // Parameter notifications raised by the running draw are already reflected
+    // in this frame's uploads; they must not schedule a redundant second pass.
+    if (!drawing && !disposed && renderer && !raf)
+      raf = requestAnimationFrame(draw);
   }
   function invalidateLayout() {
     layoutDirty = true;
@@ -136,6 +151,7 @@ function startEngine(
   }
   function drop(entry: Entry) {
     colors.delete(entry.mesh.element);
+    known.delete(entry.mesh.element);
     detach(entry);
     const binding = entry.binding;
     entry.binding = undefined;
@@ -160,6 +176,7 @@ function startEngine(
   function draw() {
     raf = 0;
     if (disposed || !renderer) return;
+    drawing = true;
     try {
       for (const [element, entry] of entries) {
         if (meshes.get(element) !== entry.mesh || !element.isConnected) {
@@ -262,7 +279,6 @@ function startEngine(
         } else if (measure) entry.output.presentation.measure(renderer.limit);
       }
       layoutDirty = false;
-      mutations.takeRecords();
       const items = [];
       for (const entry of entries.values()) {
         if (!entry.output) continue;
@@ -274,9 +290,17 @@ function startEngine(
       positionDirty = false;
       renderer.draw(items);
       for (const item of items) item.presentation.activate();
+      // Discard DOM changes the draw itself made (layers, probes, activation);
+      // anything observed later belongs to the application and re-reads colors.
+      mutations.takeRecords();
     } catch (error) {
       fail(error);
+    } finally {
+      drawing = false;
     }
+    // A binding may still request a follow-up pass from inside its own hooks.
+    if ((layoutDirty || positionDirty) && !disposed && renderer && !raf)
+      raf = requestAnimationFrame(draw);
   }
   const root = document.documentElement;
   const themeKey = () => JSON.stringify([root.dataset.theme, root.classList.contains("dark"), root.style.colorScheme]);
@@ -290,18 +314,55 @@ function startEngine(
   });
   themeChanges.observe(root, { attributes: true, attributeFilter: ["class", "style", "data-theme"] });
   preference.addEventListener("change", refreshColors);
-  const resize = new ResizeObserver(invalidateLayout);
-  const mutations = new MutationObserver(invalidateLayout);
+  // Inherited CSS (custom properties and color-scheme) can change with any
+  // ancestor attribute, DOM reparenting or stylesheet edit. A redraw after such
+  // a mutation must re-read colors instead of reusing the cached sample. DOM
+  // owned by Surface itself (layers, canvases, color probes, data-oyn-* state)
+  // never carries theme information and is ignored.
+  const ownNode = (node: Node) =>
+    node instanceof Element &&
+    (node.hasAttribute("data-oyn-layer") ||
+      node.hasAttribute("data-oyn-canvas") ||
+      node.hasAttribute("data-oyn-probe"));
+  const mutations = new MutationObserver((records) => {
+    for (const record of records) {
+      if (record.target instanceof Element && ownNode(record.target)) continue;
+      if (record.type === "attributes") {
+        if (record.attributeName?.startsWith("data-oyn-")) continue;
+      } else if (
+        [...record.addedNodes, ...record.removedNodes].every(ownNode)
+      ) {
+        continue;
+      }
+      refreshColors();
+      return;
+    }
+  });
   mutations.observe(document.body, {
     subtree: true,
     childList: true,
     attributes: true,
-    attributeFilter: ["style", "class", "open", "hidden", "dir"],
+    attributeFilter: ["style", "class", "open", "hidden", "dir", "data-theme"],
   });
+  // Stylesheet edits and swaps retheme every inherited value at once.
+  const headChanges = new MutationObserver(refreshColors);
+  if (document.head)
+    headChanges.observe(document.head, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+      attributes: true,
+    });
+  const stylesheetLoaded = (event: Event) => {
+    if (event.target instanceof Element && event.target.matches("link,style"))
+      refreshColors();
+  };
+  document.addEventListener("load", stylesheetLoaded, true);
+  const resize = new ResizeObserver(refreshColors);
   window.addEventListener("scroll", invalidatePosition, true);
-  window.addEventListener("resize", invalidateLayout);
-  window.addEventListener("transitionend", invalidateLayout, true);
-  window.addEventListener("animationend", invalidateLayout, true);
+  window.addEventListener("resize", refreshColors);
+  window.addEventListener("transitionend", refreshColors, true);
+  window.addEventListener("animationend", refreshColors, true);
   // A DPR-only change need not emit an element resize.
   let resolution: MediaQueryList;
   function watchResolution() {
@@ -320,12 +381,14 @@ function startEngine(
     cancelAnimationFrame(raf);
     mutations.disconnect();
     themeChanges.disconnect();
+    headChanges.disconnect();
+    document.removeEventListener("load", stylesheetLoaded, true);
     preference.removeEventListener("change", refreshColors);
     resize.disconnect();
     window.removeEventListener("scroll", invalidatePosition, true);
-    window.removeEventListener("resize", invalidateLayout);
-    window.removeEventListener("transitionend", invalidateLayout, true);
-    window.removeEventListener("animationend", invalidateLayout, true);
+    window.removeEventListener("resize", refreshColors);
+    window.removeEventListener("transitionend", refreshColors, true);
+    window.removeEventListener("animationend", refreshColors, true);
     resolution.removeEventListener("change", resolutionChanged);
     const errors: unknown[] = [];
     entries.forEach((entry) => {

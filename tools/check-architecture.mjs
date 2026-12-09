@@ -3,9 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 
+const slash = (name) => name.split(path.sep).join("/");
 function files(directory) {
   return fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
-    const file = path.join(directory, entry.name);
+    const file = slash(path.join(directory, entry.name));
     return entry.isDirectory()
       ? files(file)
       : /\.tsx?$/.test(file)
@@ -32,7 +33,7 @@ for (const [layer, directory] of Object.entries({
       );
     function checkImport(node, name) {
       if (name.startsWith(".")) {
-        const local = path.normalize(path.join(path.dirname(file), name));
+        const local = slash(path.normalize(path.join(path.dirname(file), name)));
         if (!local.startsWith(directory + "/"))
           report(node, "Use a public entry point across package boundaries.");
         return;
