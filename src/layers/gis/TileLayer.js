@@ -4,6 +4,7 @@ import { ColumnData, uploadToTexture } from '../../data/ColumnData.js'
 import { AXES } from '../../axes/AxisRegistry.js'
 import { registerLayerType } from '../../core/LayerTypeRegistry.js'
 import { parseCrsCode, crsToQkX, crsToQkY, ensureCrsDefined } from '../../geo/EpsgUtils.js'
+import { LruTileStore } from './tileCache.js'
 
 // ─── Tile math (standard Web Mercator / "slippy map" grid) ────────────────────
 
@@ -546,11 +547,16 @@ class TilePositionColumn extends ColumnData {
 
 // ─── TileManager ──────────────────────────────────────────────────────────────
 
-const MAX_TILE_CACHE = 50
+const MAX_TILE_CACHE = 64
+const MAX_FALLBACK_STEPS = 6   // ancestor zoom levels walked to cover a missing tile
 const DOMAIN_CHANGE_THRESHOLD = 0.02  // 2% change triggers tile sync
 
+function bboxesIntersect(a, b) {
+  return !(a.maxX < b.minX || a.minX > b.maxX || a.maxY < b.minY || a.minY > b.maxY)
+}
+
 class TileManager {
-  constructor({ regl, source, tileCrs, plotCrs, tessellation, xTexFns, yTexFns, imageTexFns, onLoad }) {
+  constructor({ regl, source, tileCrs, plotCrs, tessellation, xTexFns, yTexFns, imageTexFns, uvRangeFns, onLoad }) {
     this.regl = regl
     this.source = source
     this.tileCrs = tileCrs
@@ -559,15 +565,28 @@ class TileManager {
     this._xTexFns = xTexFns
     this._yTexFns = yTexFns
     this._imageTexFns = imageTexFns
+    this._uvRangeFns = uvRangeFns
     this.onLoad = onLoad
 
-    this.tiles = new Map()
-    this.accessOrder = []
+    // Entry shapes:
+    //   loading: { status:'loading', spec }
+    //   loaded:  { status:'loaded', spec, imgTex, xTex, yTex }
+    this.tiles = new LruTileStore({
+      dispose: (entry) => {
+        if (entry.status !== 'loaded') return
+        entry.imgTex?.destroy()
+        entry.xTex?.destroy()
+        entry.yTex?.destroy()
+      },
+    })
+    this._inFlight = new Set()          // keys whose load has not settled yet
     this._neededKeys = new Set()
-
+    this._neededSpecs = []
+    this._viewBbox = null               // tile-CRS bbox of the latest view
     this._lastXDomain = null
     this._lastYDomain = null
     this._lastViewport = null
+    this._destroyed = false
 
     const fromCode = parseCrsCode(plotCrs)
     const toCode = parseCrsCode(tileCrs)
@@ -684,12 +703,15 @@ class TileManager {
           ? buildWmtsUrl(source, z, tx, ty)
           : buildXyzUrl(source, z, tx, ty)
         const bbox = tileToMercBbox(tx, ty, z)
-        tiles.push({ key: `${z}/${tx}/${ty}`, bbox, url, type: source.type })
+        tiles.push({ key: `${z}/${tx}/${ty}`, bbox, url, type: source.type, z, x: tx, y: ty })
       }
     }
     return tiles
   }
 
+  // Recompute coverage for the current view: start loads for anything missing,
+  // release tiles that have left the view, and — crucially — rebuild the render
+  // arrays every time so stale content can never stay on screen after a move.
   syncTiles(xDomain, yDomain, viewport) {
     if (!this._domainChanged(xDomain, yDomain, viewport)) return
 
@@ -698,55 +720,130 @@ class TileManager {
     this._lastViewport = viewport ? { width: viewport.width, height: viewport.height } : null
 
     const needed = this._computeNeededTiles(xDomain, yDomain, viewport)
+    this._neededSpecs = needed
     this._neededKeys = new Set(needed.map(t => t.key))
+    this._viewBbox = this._plotBboxToTileBbox(xDomain, yDomain)
 
-    for (const tileSpec of needed) {
-      if (!this.tiles.has(tileSpec.key)) {
-        this._loadTile(tileSpec)
-      }
+    for (const spec of needed) {
+      if (!this.tiles.has(spec.key)) this._loadTile(spec)
     }
+
+    this._pruneToView()
+    this._rebuildArrays()
   }
 
-  _evictTile(key) {
-    const tile = this.tiles.get(key)
-    if (!tile) return
-    if (tile.imgTex) tile.imgTex.destroy()
-    if (tile.xTex) tile.xTex.destroy()
-    if (tile.yTex) tile.yTex.destroy()
-    this.tiles.delete(key)
-    const i = this.accessOrder.indexOf(key)
-    if (i >= 0) this.accessOrder.splice(i, 1)
+  // Keep the cache hard-bounded and free of view-exited textures.
+  // In-flight loads are protected: they own no GL resource yet, and their
+  // completion handler re-prunes before allocating anything.
+  _pruneToView() {
+    const inFlight = this._inFlight
+    const viewBbox = this._viewBbox
+    const hierarchical = !(this.source.type === 'wms' || this.source.type === 'cog' || this.source.type === 'cogTiles')
+    // Retain view slots plus every ancestor that can serve as a fallback while
+    // the slot's own tile is still loading, so panning/zooming never loses its
+    // cover imagery to LRU eviction.
+    const retain = new Set(this._neededKeys)
+    if (hierarchical) {
+      for (const spec of this._neededSpecs) {
+        for (let k = 1; k <= MAX_FALLBACK_STEPS; k++) {
+          const az = spec.z - k
+          if (az < 0) break
+          retain.add(`${az}/${spec.x >> k}/${spec.y >> k}`)
+        }
+      }
+    }
+    this.tiles.prune(MAX_TILE_CACHE, {
+      retain,
+      neverEvict: inFlight,
+      isStale: viewBbox
+        ? (entry) => entry.status === 'loaded' && !retain.has(entry.spec.key) &&
+            !bboxesIntersect(entry.spec.bbox, viewBbox)
+        : null,
+    })
+  }
+
+  // Build one render item per needed view slot. For XYZ/WMTS a missing tile is
+  // covered by a sub-region of the closest loaded ancestor so the view is always
+  // filled by imagery that actually belongs to that geography — no old-zoom
+  // residue, no blank flashes while the target-resolution tiles stream in.
+  _buildRenderItems() {
+    const items = []
+    const hierarchical = !(this.source.type === 'wms' || this.source.type === 'cog' || this.source.type === 'cogTiles')
+
+    for (const spec of this._neededSpecs) {
+      const entry = this.tiles.get(spec.key)
+      if (entry?.status === 'loaded') {
+        items.push({ entry, range: [0, 0, 1, 1] })
+        continue
+      }
+      if (!hierarchical) continue   // WMS/COG: no zoom hierarchy — leave blank until loaded
+
+      let found = false
+      for (let k = 1; k <= MAX_FALLBACK_STEPS; k++) {
+        const az = spec.z - k
+        if (az < 0) break
+        const ax = spec.x >> k
+        const ay = spec.y >> k
+        const ancestor = this.tiles.get(`${az}/${ax}/${ay}`)
+        if (ancestor?.status === 'loaded') {
+          const stride = 1 << k
+          const qx = spec.x - ax * stride
+          const qy = spec.y - ay * stride
+          items.push({
+            entry: ancestor,
+            // UV sub-rectangle of the ancestor tile covering this slot
+            // (v=0 at tile top, matching the flipped GL v in buildTileMesh).
+            range: [qx / stride, qy / stride, (qx + 1) / stride, (qy + 1) / stride],
+          })
+          found = true
+          break
+        }
+      }
+      // No ancestor available: the slot stays empty until its own tile loads.
+      void found
+    }
+    return items
   }
 
   _rebuildArrays() {
-    const loaded = [...this.tiles.values()].filter(t => t.status === 'loaded')
     this._xTexFns.length = 0
     this._yTexFns.length = 0
     this._imageTexFns.length = 0
-    // Always keep at least one entry so isTiledTexClosure detection stays true.
-    if (loaded.length === 0) {
+    this._uvRangeFns.length = 0
+
+    const items = this._buildRenderItems()
+    // Always keep at least one entry so isTiledTexClosure detection stays true;
+    // the null-skip in the render loop suppresses drawing until tiles arrive.
+    if (items.length === 0) {
       this._xTexFns.push(() => null)
       this._yTexFns.push(() => null)
       this._imageTexFns.push(() => null)
+      this._uvRangeFns.push(() => [0, 0, 1, 1])
       return
     }
-    for (const tile of loaded) {
-      this._xTexFns.push(() => tile.xTex)
-      this._yTexFns.push(() => tile.yTex)
-      this._imageTexFns.push(() => tile.imgTex)
+    for (const item of items) {
+      const { entry, range } = item
+      // Position textures describe the whole ancestor tile; the per-tile
+      // u_uv_range uniform clamps the shared uv attribute to the sub-range so
+      // only the slot region of the ancestor geometry is rasterised.
+      this._xTexFns.push(() => entry.xTex)
+      this._yTexFns.push(() => entry.yTex)
+      this._imageTexFns.push(() => entry.imgTex)
+      this._uvRangeFns.push(() => range)
+      entry._renderRange = range
     }
   }
 
   async _loadTile(tileSpec) {
-    this.tiles.set(tileSpec.key, { status: 'loading' })
-    this.accessOrder.push(tileSpec.key)
+    this._inFlight.add(tileSpec.key)
+    this.tiles.set(tileSpec.key, { status: 'loading', spec: tileSpec })
 
     try {
       let imgTex
       if (tileSpec.type === 'cog' || tileSpec.type === 'cogTiles') {
         const cogSource = tileSpec.type === 'cogTiles' ? { ...this.source, url: tileSpec.url } : this.source
         const result = await fetchCogData(cogSource, tileSpec.bbox, tileSpec.width, tileSpec.height)
-        if (!this.tiles.has(tileSpec.key)) return
+        if (this._destroyed || !this.tiles.has(tileSpec.key)) return
         if (!result) throw new Error(`COG fetch returned no data for tile ${tileSpec.key}`)
         const format = result.bands >= 4 ? 'rgba' : 'rgb'
         imgTex = this.regl.texture({ data: result.data, width: result.width, height: result.height, format, type: 'uint8', flipY: false, min: 'linear', mag: 'linear' })
@@ -758,7 +855,9 @@ class TileManager {
           img.onerror = () => reject(new Error(`Failed to load tile: ${tileSpec.url}`))
           img.src = tileSpec.url
         })
-        if (!this.tiles.has(tileSpec.key)) return
+        // A source/layer switch (or view move that pruned the slot) must not
+        // leave this late response allocating GL resources on a dead manager.
+        if (this._destroyed || !this.tiles.has(tileSpec.key)) return
         imgTex = this.regl.texture({ data: img, flipY: false, min: 'linear', mag: 'linear' })
       }
 
@@ -775,36 +874,35 @@ class TileManager {
       const xTex = uploadToTexture(this.regl, xArr)
       const yTex = uploadToTexture(this.regl, yArr)
 
-      this.tiles.set(tileSpec.key, { status: 'loaded', imgTex, xTex, yTex })
+      this.tiles.set(tileSpec.key, { status: 'loaded', spec: tileSpec, imgTex, xTex, yTex })
+      this.tiles.touch(tileSpec.key)
 
-      const neededKeys = this._neededKeys
-      if (this.source.type === 'wms' || this.source.type === 'cog') {
-        for (const key of [...this.tiles.keys()]) {
-          if (key !== tileSpec.key && !neededKeys.has(key)) this._evictTile(key)
-        }
-      } else if (this.tiles.size > MAX_TILE_CACHE) {
-        for (const key of this.accessOrder) {
-          if (key !== tileSpec.key && !neededKeys.has(key) && this.tiles.has(key)) {
-            this._evictTile(key)
-            if (this.tiles.size <= MAX_TILE_CACHE) break
-          }
-        }
-      }
-
+      // Enforce the bound immediately, then refresh what the view draws.
+      this._pruneToView()
       this._rebuildArrays()
       this.onLoad()
     } catch (err) {
-      this.tiles.delete(tileSpec.key)
-      const i = this.accessOrder.indexOf(tileSpec.key)
-      if (i >= 0) this.accessOrder.splice(i, 1)
+      if (this.tiles.has(tileSpec.key)) this.tiles.delete(tileSpec.key)
       console.warn(`[TileLayer] ${err.message}`)
+    } finally {
+      this._inFlight.delete(tileSpec.key)
     }
   }
 
+  // Release every GPU resource and retire all in-flight loads. Called when the
+  // layer is rebuilt (source switch / layer-type switch / plot teardown).
   destroy() {
-    for (const key of [...this.tiles.keys()]) {
-      this._evictTile(key)
-    }
+    this._destroyed = true
+    this._inFlight.clear()
+    this.tiles.clear()
+    this._xTexFns.length = 0
+    this._yTexFns.length = 0
+    this._imageTexFns.length = 0
+    this._uvRangeFns.length = 0
+    this._xTexFns.push(() => null)
+    this._yTexFns.push(() => null)
+    this._imageTexFns.push(() => null)
+    this._uvRangeFns.push(() => [0, 0, 1, 1])
   }
 }
 
@@ -815,11 +913,13 @@ class TileManager {
 const TILE_VERT = `#version 300 es
   precision mediump float;
   in vec2 uv;
-  out vec2 vUv;
+  out vec2 vRawUv;
 
   void main() {
     gl_Position = plot_pos(vec2(x_pos, y_pos));
-    vUv = uv;
+    // Raw tile uv [0,1]; the fragment shader culls and remaps it when this
+    // draw is an ancestor sub-region covering a not-yet-loaded child slot.
+    vRawUv = uv;
   }
 `
 
@@ -828,10 +928,17 @@ const TILE_FRAG = `#version 300 es
   precision mediump float;
   uniform sampler2D tileTexture;
   uniform float u_opacity;
-  in vec2 vUv;
+  uniform vec4 u_uv_range;
+  in vec2 vRawUv;
 
   void main() {
-    vec4 color = texture(tileTexture, vUv);
+    // Ancestor fallback draws the whole ancestor mesh, but only the sub-region
+    // belonging to this view slot may write — discard everything else so sibling
+    // slots never overlap or stretch. Native tiles use the full [0,1] range.
+    if (vRawUv.x < u_uv_range.x || vRawUv.x > u_uv_range.z ||
+        vRawUv.y < u_uv_range.y || vRawUv.y > u_uv_range.w) discard;
+    vec2 imgUv = (vRawUv - u_uv_range.xy) / max(u_uv_range.zw - u_uv_range.xy, vec2(1e-6));
+    vec4 color = texture(tileTexture, imgUv);
     fragColor = gladly_apply_color(vec4(color.rgb, color.a * u_opacity));
   }
 `
@@ -899,6 +1006,7 @@ class TileLayerType extends LayerType {
     const xTexFns = [() => null]
     const yTexFns = [() => null]
     const imageTexFns = [() => null]
+    const uvRangeFns = [() => [0, 0, 1, 1]]
 
     const tileManagerRef = { manager: null }
 
@@ -927,7 +1035,7 @@ class TileLayerType extends LayerType {
         tileManagerRef.manager = new TileManager({
           regl, source,
           tileCrs: effectiveTileCrs, plotCrs: effectivePlotCrs, tessellation: N,
-          xTexFns, yTexFns, imageTexFns,
+          xTexFns, yTexFns, imageTexFns, uvRangeFns,
           onLoad: () => plot.scheduleRender(),
         })
         plot.scheduleRender()
@@ -956,10 +1064,20 @@ class TileLayerType extends LayerType {
       // uv: Float32Array buffer attribute — shared across all tiles (bbox-independent).
       attributes: { x_pos: xCol, y_pos: yCol, uv: sharedUvs },
       // tileTexture: live fn[] of per-tile image textures, detected as tiled closure.
-      uniforms: { tileTexture: imageTexFns, u_opacity: () => parameters.opacity ?? 1.0 },
+      // u_uv_range: per-tile ancestor sub-rectangle (full range for native tiles).
+      uniforms: {
+        tileTexture: imageTexFns,
+        u_uv_range: uvRangeFns,
+        u_opacity: () => parameters.opacity ?? 1.0,
+      },
       domains: {},
       blend: { enable: true, func: { src: 'src alpha', dst: 'one minus src alpha' } },
       parameters,
+      // Internal handle used by lifecycle tests and the rebuild teardown path.
+      _tileManager: tileManagerRef,
+      // Releases every tile texture/mesh when the layer is rebuilt or the plot
+      // is destroyed (invoked from Plot._initialize / Plot.destroy).
+      _onDestroy: () => tileManagerRef.manager?.destroy(),
     }]
   }
 
@@ -977,4 +1095,4 @@ class TileLayerType extends LayerType {
 export const tileLayerType = new TileLayerType()
 registerLayerType('tile', tileLayerType)
 
-export { TileLayerType }
+export { TileLayerType, TileManager }

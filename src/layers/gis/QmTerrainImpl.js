@@ -9,8 +9,9 @@ import {
 } from './TileLayer.js'
 import { SatTileCache, TERRAIN_FRAG } from './ImageTerrainImpl.js'
 import { parseQuantizedMesh } from './QuantizedMesh.js'
+import { LruTileStore } from './tileCache.js'
 
-const MAX_TILE_CACHE = 50
+const MAX_TILE_CACHE = 48
 const DOMAIN_CHANGE_THRESHOLD = 0.02
 
 // ─── SyncColumn ───────────────────────────────────────────────────────────────
@@ -65,13 +66,28 @@ class QmTileManager {
     this._satCacheRef = satCacheRef
     this.onLoad = onLoad
 
-    this.tiles = new Map()
-    this.accessOrder = []
+    // Entry shapes:
+    //   loading: { status:'loading', spec }
+    //   loaded:  { status:'loaded', spec, triangleCount, xBuf, zBuf, elevBuf,
+    //              satXArr, satYArr, satCrsBbox, lastSatKey, satUvXBuf, satUvYBuf, satTex }
+    this.tiles = new LruTileStore({
+      dispose: (entry) => {
+        if (entry.status !== 'loaded') return
+        entry.xBuf?.destroy()
+        entry.zBuf?.destroy()
+        entry.elevBuf?.destroy()
+        entry.satUvXBuf?.destroy()
+        entry.satUvYBuf?.destroy()
+      },
+    })
+    this._inFlight = new Set()
     this._neededKeys = new Set()
+    this._neededSpecs = []
 
     this._lastXDomain = null
     this._lastYDomain = null
     this._lastViewport = null
+    this._destroyed = false
 
     const plotCode = parseCrsCode(plotCrs)
     const satCode  = parseCrsCode(satTileCrs)
@@ -166,18 +182,34 @@ class QmTileManager {
 
     const needed = this._computeNeededTiles(xDomain, yDomain, viewport)
     this._neededKeys = new Set(needed.map(t => t.key))
+    this._neededSpecs = needed
 
     for (const spec of needed) {
       if (!this.tiles.has(spec.key)) this._loadTile(spec)
     }
+    this._pruneToView()
+  }
+
+  // Hard-bounded cache: tiles that have left the view release their GPU buffers
+  // immediately; in-flight loads are protected and re-pruned on completion.
+  _pruneToView() {
+    this.tiles.prune(MAX_TILE_CACHE, {
+      retain: this._neededKeys,
+      neverEvict: this._inFlight,
+      isStale: (entry) => entry.status === 'loaded' && !this._neededKeys.has(entry.spec.key),
+    })
   }
 
   requestSatTiles(viewport) {
     const satCache = this._satCacheRef.cache
     if (!satCache) return
-    for (const tile of this.tiles.values()) {
-      if (tile.status !== 'loaded') continue
-      satCache.requestForBbox(tile.satCrsBbox, viewport)
+    // Only the tiles the current view actually needs drive imagery requests —
+    // requesting for every cached tile each frame thrashes the bounded sat cache.
+    for (const spec of this._neededSpecs) {
+      const tile = this.tiles.get(spec.key)
+      if (tile?.status === 'loaded') {
+        satCache.requestForBbox(tile.satCrsBbox, viewport)
+      }
     }
   }
 
@@ -187,8 +219,9 @@ class QmTileManager {
     const satCache = this._satCacheRef.cache
     if (!satCache) return
 
-    for (const tile of this.tiles.values()) {
-      if (tile.status !== 'loaded') continue
+    for (const spec of this._neededSpecs) {
+      const tile = this.tiles.get(spec.key)
+      if (tile?.status !== 'loaded') continue
       const sat = satCache.getBestAvailable(tile.satCrsBbox)
       if (!sat || sat.key === tile.lastSatKey) continue
 
@@ -210,21 +243,24 @@ class QmTileManager {
     }
   }
 
-  // Returns all loaded tiles that have sat UV buffers ready to draw.
+  // Only tiles belonging to the current view are ever drawn.
   getLoadedTiles() {
-    return [...this.tiles.values()].filter(t => t.status === 'loaded' && t.satUvXBuf)
+    return this._neededSpecs
+      .map(spec => this.tiles.get(spec.key))
+      .filter(tile => tile?.status === 'loaded' && tile.satUvXBuf)
   }
 
   async _loadTile(spec) {
-    this.tiles.set(spec.key, { status: 'loading' })
-    this.accessOrder.push(spec.key)
+    this._inFlight.add(spec.key)
+    this.tiles.set(spec.key, { status: 'loading', spec })
 
     try {
       const response = await fetch(spec.url)
       if (!response.ok) throw new Error(`HTTP ${response.status} fetching ${spec.url}`)
       const buffer = await response.arrayBuffer()
 
-      if (!this.tiles.has(spec.key)) return  // evicted while loading
+      // Evicted while loading, or the manager was retired by a layer switch.
+      if (this._destroyed || !this.tiles.has(spec.key)) return
 
       const { triangleCount, indices, u: uArr, v: vArr, elevation: elevArr } =
         parseQuantizedMesh(buffer)
@@ -260,17 +296,9 @@ class QmTileManager {
       }
       const satCrsBbox = { minX: mnSX, maxX: mxSX, minY: mnSY, maxY: mxSY }
 
-      if (this.tiles.size > MAX_TILE_CACHE) {
-        for (const k of this.accessOrder) {
-          if (k !== spec.key && !this._neededKeys.has(k) && this.tiles.has(k)) {
-            this._evictTile(k)
-            if (this.tiles.size <= MAX_TILE_CACHE) break
-          }
-        }
-      }
-
       this.tiles.set(spec.key, {
         status: 'loaded',
+        spec,
         triangleCount,
         xBuf:   this.regl.buffer({ data: xArr,  type: 'float' }),
         zBuf:   this.regl.buffer({ data: zArr,  type: 'float' }),
@@ -281,30 +309,21 @@ class QmTileManager {
         satUvYBuf: null,
         satTex:    null,
       })
+      this.tiles.touch(spec.key)
+      this._pruneToView()
       this.onLoad()
     } catch (err) {
-      this.tiles.delete(spec.key)
-      const i = this.accessOrder.indexOf(spec.key)
-      if (i >= 0) this.accessOrder.splice(i, 1)
+      if (this.tiles.has(spec.key)) this.tiles.delete(spec.key)
       console.warn(`[QmTerrainImpl] ${err.message}`)
+    } finally {
+      this._inFlight.delete(spec.key)
     }
   }
 
-  _evictTile(key) {
-    const tile = this.tiles.get(key)
-    if (!tile) return
-    tile.xBuf?.destroy()
-    tile.zBuf?.destroy()
-    tile.elevBuf?.destroy()
-    tile.satUvXBuf?.destroy()
-    tile.satUvYBuf?.destroy()
-    this.tiles.delete(key)
-    const i = this.accessOrder.indexOf(key)
-    if (i >= 0) this.accessOrder.splice(i, 1)
-  }
-
   destroy() {
-    for (const key of [...this.tiles.keys()]) this._evictTile(key)
+    this._destroyed = true
+    this._inFlight.clear()
+    this.tiles.clear()
   }
 }
 
@@ -441,6 +460,15 @@ export class QmTerrainImpl extends LayerType {
       _syncColumn:  syncCol,
       _qmManager:   qmManagerRef,
       _opacity:     opacity,
+      // Release quantized-mesh GPU buffers and draped-imagery textures when the
+      // layer is rebuilt or the plot is destroyed. In-flight fetches are retired
+      // by the epoch check and cannot allocate on the live context afterwards.
+      _onDestroy: () => {
+        qmManagerRef.manager?.destroy()
+        satCacheRef.cache?.destroy()
+        qmManagerRef.manager = null
+        satCacheRef.cache = null
+      },
     }]
   }
 

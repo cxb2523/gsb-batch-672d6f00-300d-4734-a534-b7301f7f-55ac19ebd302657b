@@ -9,9 +9,11 @@ import {
   makeSourceSchema, SAT_PRESETS, DTM_PRESETS,
   fetchCogData, buildCogTilesUrl,
 } from './TileLayer.js'
+import { LruTileStore } from './tileCache.js'
 
 const DOMAIN_CHANGE_THRESHOLD = 0.02
-const MAX_TILE_CACHE = 50
+const MAX_DTM_TILE_CACHE = 48
+const MAX_SAT_TILE_CACHE = 48
 
 // ─── Terrain mesh builder ─────────────────────────────────────────────────────
 
@@ -145,13 +147,28 @@ class DtmTileManager {
     this._satCacheRef = satCacheRef
     this.onLoad = onLoad
 
-    this.tiles = new Map()
-    this.accessOrder = []
+    // Entry shapes:
+    //   loading: { status:'loading', spec }
+    //   loaded:  { status:'loaded', spec, slot: { dtmTex, xTex, zTex, satXArr,
+    //              satYArr, satCrsBbox, satUvXTex, satUvYTex, _lastSatKey } }
+    this.tiles = new LruTileStore({
+      dispose: (entry) => {
+        if (entry.status !== 'loaded') return
+        const s = entry.slot
+        s.xTex?.destroy()
+        s.zTex?.destroy()
+        s.dtmTex?.destroy()
+        s.satUvXTex?.destroy()
+        s.satUvYTex?.destroy()
+      },
+    })
+    this._inFlight = new Set()
     this._neededKeys = new Set()
     this._neededSpecs = []
     this._lastXDomain = null
     this._lastYDomain = null
     this._lastViewport = null
+    this._destroyed = false
 
     const fromCode = parseCrsCode(plotCrs)
     const toCode   = parseCrsCode(dtmTileCrs)
@@ -316,18 +333,39 @@ class DtmTileManager {
     for (const spec of needed) {
       if (!this.tiles.has(spec.key)) this._loadTile(spec)
     }
+    this._pruneToView()
     this._rebuildArrays()
+  }
+
+  // Hard-bounded cache: view-exited loaded tiles are released first, then LRU
+  // entries outside the current view; in-flight loads are protected. Ancestor
+  // tiles referenced by the fallback walk in _rebuildArrays are retained while
+  // their view slot is still missing its own tile.
+  _pruneToView() {
+    const retain = new Set(this._neededKeys)
+    const hierarchical = !(this.source.type === 'wms' || this.source.type === 'cog' || this.source.type === 'cogTiles')
+    if (hierarchical) {
+      for (const spec of this._neededSpecs) {
+        for (let k = 1; k <= 4; k++) {
+          const az = spec.z - k
+          if (az < 0) break
+          retain.add(`${az}/${spec.x >> k}/${spec.y >> k}`)
+        }
+      }
+    }
+    this.tiles.prune(MAX_DTM_TILE_CACHE, {
+      retain,
+      neverEvict: this._inFlight,
+      isStale: (entry) => entry.status === 'loaded' && !retain.has(entry.spec.key),
+    })
   }
 
   requestSatTiles(viewport) {
     const satCache = this._satCacheRef.cache
     if (!satCache) return
-    for (const [key, tile] of this.tiles.entries()) {
-      if (tile.status !== 'loaded') continue
-      // For WMS/COG, only request sat tiles for the current needed tile(s).
-      // Old tiles accumulate in the cache (different bbox per pan position)
-      // and would otherwise trigger sat tile requests for stale positions every frame.
-      if ((this.source.type === 'wms' || this.source.type === 'cog') && !this._neededKeys.has(key)) continue
+    for (const spec of this._neededSpecs) {
+      const tile = this.tiles.get(spec.key)
+      if (tile?.status !== 'loaded') continue
       satCache.requestForBbox(tile.slot.satCrsBbox, viewport)
     }
   }
@@ -436,29 +474,15 @@ class DtmTileManager {
     }
   }
 
-  _evictTile(key) {
-    const tile = this.tiles.get(key)
-    if (!tile) return
-    tile.slot?.xTex?.destroy()
-    tile.slot?.zTex?.destroy()
-    tile.slot?.dtmTex?.destroy()
-    tile.slot?.satUvXTex?.destroy()
-    tile.slot?.satUvYTex?.destroy()
-    this.tiles.delete(key)
-    const i = this.accessOrder.indexOf(key)
-    if (i >= 0) this.accessOrder.splice(i, 1)
-    this._rebuildArrays()
-  }
-
   async _loadTile(spec) {
-    this.tiles.set(spec.key, { status: 'loading' })
-    this.accessOrder.push(spec.key)
+    this._inFlight.add(spec.key)
+    this.tiles.set(spec.key, { status: 'loading', spec })
     try {
       let dtmTex
       if (spec.type === 'cog' || spec.type === 'cogTiles') {
         const cogSource = spec.type === 'cogTiles' ? { ...this.source, url: spec.url } : this.source
         const result = await fetchCogData(cogSource, spec.bbox, spec.width, spec.height, 'nearest')
-        if (!this.tiles.has(spec.key)) return
+        if (this._destroyed || !this.tiles.has(spec.key)) return
         if (!result) throw new Error(`COG DTM fetch returned no data for ${spec.key}`)
         if (result.isFloat) {
           // Pad single-channel float32 into RGBA float so WebGL 2 can sample it.
@@ -478,16 +502,13 @@ class DtmTileManager {
           img.onerror = () => reject(new Error(`Failed to load DTM tile: ${spec.url}`))
           img.src = spec.url
         })
-        if (!this.tiles.has(spec.key)) return
+        // Late responses from a superseded manager must never touch the GL context.
+        if (this._destroyed || !this.tiles.has(spec.key)) return
         dtmTex = this.regl.texture({ data: img, flipY: false, min: 'nearest', mag: 'nearest', format: 'rgba', type: 'uint8' })
       }
 
       const { positions, satPositions, vertexCount, satCrsBbox } =
         buildTerrainTileMesh(spec.bbox, this.dtmTileCrs, this.plotCrs, this.satTileCrs, this.tessellation)
-      console.log('[DtmTileManager] loaded tile', spec.key,
-        '| spec.bbox', spec.bbox, '| dtmTileCrs', this.dtmTileCrs,
-        '| plotCrs', this.plotCrs, '| satTileCrs', this.satTileCrs,
-        '| satCrsBbox', satCrsBbox)
 
       const xArr = new Float32Array(vertexCount)
       const zArr = new Float32Array(vertexCount)
@@ -505,43 +526,43 @@ class DtmTileManager {
       const xTex = uploadToTexture(this.regl, xArr)
       const zTex = uploadToTexture(this.regl, zArr)
 
-      if (this.source.type === 'wms' || this.source.type === 'cog') {
-        // WMS/COG tiles are view-specific, so stale ones are useless — evict immediately.
-        for (const k of [...this.tiles.keys()]) {
-          if (k !== spec.key && !this._neededKeys.has(k)) this._evictTile(k)
-        }
-      } else if (this.tiles.size > MAX_TILE_CACHE) {
-        for (const k of this.accessOrder) {
-          if (k !== spec.key && this.tiles.has(k)) {
-            this._evictTile(k)
-            if (this.tiles.size <= MAX_TILE_CACHE) break
-          }
-        }
-      }
-
       // satXArr/satYArr kept as CPU arrays; UV textures computed in _rebuildArrays.
       this.tiles.set(spec.key, {
         status: 'loaded',
+        spec,
         slot: { dtmTex, xTex, zTex, satXArr, satYArr, satCrsBbox },
       })
+      this.tiles.touch(spec.key)
+
+      // Enforce the hard bound (view-exited tiles first, then LRU) and refresh
+      // the draw lists so only current-view geometry is rendered.
+      this._pruneToView()
       this._rebuildArrays()
       this.onLoad()
     } catch (err) {
-      this.tiles.delete(spec.key)
-      const i = this.accessOrder.indexOf(spec.key)
-      if (i >= 0) this.accessOrder.splice(i, 1)
+      if (this.tiles.has(spec.key)) this.tiles.delete(spec.key)
       console.warn(`[TerrainTileLayer] ${err.message}`,
         '| spec.bbox', spec.bbox, '| dtmTileCrs', this.dtmTileCrs,
         '| plotCrs', this.plotCrs, '| satTileCrs', this.satTileCrs)
+    } finally {
+      this._inFlight.delete(spec.key)
     }
   }
 
   destroy() {
-    for (const key of [...this.tiles.keys()]) this._evictTile(key)
+    this._destroyed = true
+    this._inFlight.clear()
+    this.tiles.clear()
+    this._rebuildArrays()
   }
 }
 
 // ─── SatTileCache ─────────────────────────────────────────────────────────────
+//
+// Bounded LRU of draped-imagery textures shared by every DTM tile. Entries:
+//   loading: { status:'loading' }   loaded: { status:'loaded', texture, bounds }
+// The hard bound is enforced on every settle, protecting in-flight loads so the
+// total texture footprint can never grow with browsing history.
 
 export class SatTileCache {
   constructor({ regl, source, satTileCrs, onLoad }) {
@@ -549,8 +570,13 @@ export class SatTileCache {
     this.source = source
     this.satTileCrs = satTileCrs
     this.onLoad = onLoad
-    this.tiles = new Map()
-    this.accessOrder = []
+    this.tiles = new LruTileStore({
+      dispose: (entry) => {
+        if (entry.status === 'loaded') entry.texture?.destroy()
+      },
+    })
+    this._inFlight = new Set()
+    this._destroyed = false
   }
 
   // Returns { texture, bounds, key } for the best available sat tile covering satCrsBbox,
@@ -560,7 +586,11 @@ export class SatTileCache {
     if (source.type === 'wms') {
       const key  = this._wmsKey(satCrsBbox)
       const tile = this.tiles.get(key)
-      return tile?.status === 'loaded' ? { texture: tile.texture, bounds: satCrsBbox, key } : null
+      if (tile?.status === 'loaded') {
+        this.tiles.touch(key)
+        return { texture: tile.texture, bounds: satCrsBbox, key }
+      }
+      return null
     }
     const cx = (satCrsBbox.minX + satCrsBbox.maxX) / 2
     const cy = (satCrsBbox.minY + satCrsBbox.maxY) / 2
@@ -577,7 +607,10 @@ export class SatTileCache {
       const [tx, ty] = mercToTileXY(cx, cy, z)
       const key  = `${z}/${tx}/${ty}`
       const tile = this.tiles.get(key)
-      if (tile?.status === 'loaded') return { texture: tile.texture, bounds: tileToMercBbox(tx, ty, z), key }
+      if (tile?.status === 'loaded') {
+        this.tiles.touch(key)
+        return { texture: tile.texture, bounds: tileToMercBbox(tx, ty, z), key }
+      }
     }
     return null
   }
@@ -627,8 +660,8 @@ export class SatTileCache {
   }
 
   async _loadTile({ key, url, bounds }) {
+    this._inFlight.add(key)
     this.tiles.set(key, { status: 'loading' })
-    this.accessOrder.push(key)
     try {
       const img = new Image()
       img.crossOrigin = 'anonymous'
@@ -637,26 +670,19 @@ export class SatTileCache {
         img.onerror = () => reject(new Error(`Failed to load sat tile: ${url}`))
         img.src = url
       })
-      if (!this.tiles.has(key)) return
+      // A layer/source switch invalidates this response before it can allocate.
+      if (this._destroyed || !this.tiles.has(key)) return
       const texture = this.regl.texture({ data: img, flipY: false, min: 'linear', mag: 'linear' })
       this.tiles.set(key, { status: 'loaded', texture, bounds })
-      console.log('[Terrain] sat tile loaded', key, 'bounds', bounds, img.width, 'x', img.height)
-      if (this.tiles.size > MAX_TILE_CACHE) {
-        for (const k of this.accessOrder) {
-          if (k !== key && this.tiles.has(k)) {
-            this.tiles.get(k).texture?.destroy()
-            this.tiles.delete(k)
-            this.accessOrder.splice(this.accessOrder.indexOf(k), 1)
-            if (this.tiles.size <= MAX_TILE_CACHE) break
-          }
-        }
-      }
+      this.tiles.touch(key)
+      // Hard bound: drop the least-recently-used loaded entries, never in-flight.
+      this.tiles.prune(MAX_SAT_TILE_CACHE, { neverEvict: this._inFlight })
       this.onLoad()
     } catch (err) {
-      this.tiles.delete(key)
-      const i = this.accessOrder.indexOf(key)
-      if (i >= 0) this.accessOrder.splice(i, 1)
+      if (this.tiles.has(key)) this.tiles.delete(key)
       console.warn(`[TerrainTileLayer] ${err.message}`)
+    } finally {
+      this._inFlight.delete(key)
     }
   }
 
@@ -665,7 +691,8 @@ export class SatTileCache {
   }
 
   destroy() {
-    for (const tile of this.tiles.values()) tile.texture?.destroy()
+    this._destroyed = true
+    this._inFlight.clear()
     this.tiles.clear()
   }
 }
@@ -911,6 +938,15 @@ export class ImageTerrainImpl extends LayerType {
         u_opacity:       opacity,
       },
       domains: {},
+      // Release every DTM mesh/texture and draped-imagery texture when the layer
+      // is rebuilt (source switch) or the plot is destroyed. Late async tile
+      // loads are retired via the manager/cache epoch and never touch GL again.
+      _onDestroy: () => {
+        dtmManagerRef.manager?.destroy()
+        satCacheRef.cache?.destroy()
+        dtmManagerRef.manager = null
+        satCacheRef.cache = null
+      },
     }]
   }
 

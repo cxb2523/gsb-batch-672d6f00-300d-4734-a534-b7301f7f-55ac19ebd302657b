@@ -740,7 +740,13 @@ export class Plot extends GlBase {
     }
 
     // Destroy GPU buffers owned by the previous layer set before rebuilding.
+    // Layer types that own resources outside _bufferProps (tile managers,
+    // framebuffers, …) release them through _onDestroy so a source/layer switch
+    // can never leak textures or leave two layers' content composited together.
     for (const layer of this._layers) {
+      if (typeof layer._onDestroy === 'function') {
+        try { layer._onDestroy() } catch (e) { console.warn('[gladly] layer _onDestroy failed:', e) }
+      }
       for (const buf of Object.values(layer._bufferProps ?? {})) {
         if (buf && typeof buf.destroy === 'function') buf.destroy()
       }
@@ -1340,6 +1346,14 @@ export class Plot extends GlBase {
   destroy() {
     getMasterCanvas().unregister(this)
     globalResourceRegistry.releaseOwner(this)
+
+    // Release layer-owned GPU resources (tile caches, custom buffers) that live
+    // outside the _bufferProps map the rebuild path handles.
+    for (const layer of this._layers) {
+      if (typeof layer._onDestroy === 'function') {
+        try { layer._onDestroy() } catch (e) { console.warn('[gladly] layer _onDestroy failed:', e) }
+      }
+    }
 
     for (const float of this._floats.values()) {
       float.destroy()
