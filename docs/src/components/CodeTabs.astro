@@ -1,0 +1,161 @@
+---
+import { Code } from 'astro:components';
+import InstallCommand from './InstallCommand.astro';
+import type { CodeExample, InstallExample } from '../examples/code-examples.ts';
+
+interface Props {
+  id: string;
+  label: string;
+  examples: readonly (CodeExample | InstallExample)[];
+  heading?: string;
+}
+
+const { id, label, examples, heading } = Astro.props;
+---
+
+<code-tabs class:list={['code-tabs', { 'install-tabs': heading }]}>
+  <div class="code-tab-header">
+    {heading && <p class="code-tab-heading"><strong>{heading}</strong></p>}
+    <div class="code-tab-list" role="tablist" aria-label={label} data-agent-docs-exclude hidden>
+      {examples.map(({ label }, index) => (
+        <button
+          type="button"
+          role="tab"
+          id={`${id}-tab-${index}`}
+          aria-controls={`${id}-panel-${index}`}
+          aria-selected={index === 0 ? 'true' : 'false'}
+          tabindex={index === 0 ? 0 : -1}
+        >{label}</button>
+      ))}
+    </div>
+  </div>
+  {examples.map((example, index) => (
+    <div class="code-tab-panel" id={`${id}-panel-${index}`} data-code-panel>
+      <p class="code-tab-caption"><strong>{example.label}</strong></p>
+      {'command' in example
+        ? <InstallCommand label={heading ?? label} command={example.command} />
+        : <Code code={example.code} lang={example.lang} theme="github-dark" />}
+    </div>
+  ))}
+</code-tabs>
+
+<script>
+  class CodeTabs extends HTMLElement {
+    connectedCallback() {
+      const tablist = this.querySelector<HTMLElement>('[role="tablist"]');
+      if (!tablist || !tablist.hidden) return;
+
+      const tabs = Array.from(tablist.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+      const panels = Array.from(this.querySelectorAll<HTMLElement>('[data-code-panel]'));
+      if (tabs.length === 0 || tabs.length !== panels.length) return;
+      const activate = (selected: number, focus = false) => {
+        tabs.forEach((tab, index) => {
+          const active = index === selected;
+          tab.setAttribute('aria-selected', String(active));
+          tab.tabIndex = active ? 0 : -1;
+          panels[index].hidden = !active;
+        });
+        if (focus) tabs[selected].focus();
+      };
+
+      tabs.forEach((tab, index) => {
+        panels[index].setAttribute('role', 'tabpanel');
+        panels[index].setAttribute('aria-labelledby', tab.id);
+        panels[index].tabIndex = 0;
+        tab.addEventListener('click', () => activate(index));
+        tab.addEventListener('keydown', (event) => {
+          const last = tabs.length - 1;
+          let next: number;
+          switch (event.key) {
+            case 'ArrowLeft':
+              next = index === 0 ? last : index - 1;
+              break;
+            case 'ArrowRight':
+              next = index === last ? 0 : index + 1;
+              break;
+            case 'Home':
+              next = 0;
+              break;
+            case 'End':
+              next = last;
+              break;
+            default:
+              return;
+          }
+          event.preventDefault();
+          activate(next, true);
+        });
+      });
+
+      activate(0);
+      tablist.hidden = false;
+      this.dataset.ready = 'true';
+    }
+  }
+
+  customElements.define('code-tabs', CodeTabs);
+</script>
+
+<style>
+  .code-tabs {
+    display: block;
+    margin: 25px 0;
+  }
+  .install-tabs .code-tab-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+    margin-bottom: 8px;
+  }
+  .code-tab-heading {
+    margin: 0;
+    color: #ceced4;
+    font-size: 14px;
+  }
+  .code-tab-list:not([hidden]) {
+    display: flex;
+    overflow-x: auto;
+    border: 1px solid #343439;
+    border-bottom: 0;
+    border-radius: 4px 4px 0 0;
+    background: #141416;
+  }
+  .code-tab-list button {
+    flex: none;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    background: transparent;
+    color: #bcbcc3;
+    padding: 11px 14px;
+    font: inherit;
+    font-size: 14px;
+    cursor: pointer;
+  }
+  .install-tabs .code-tab-list {
+    border: 0;
+    background: transparent;
+  }
+  .install-tabs .code-tab-list button {
+    padding: 6px 9px;
+    font-size: 13px;
+  }
+  .code-tab-list button:hover,
+  .code-tab-list button[aria-selected='true'] {
+    color: #f7f7f7;
+  }
+  .code-tab-list button[aria-selected='true'] {
+    border-bottom-color: #ededed;
+  }
+  .code-tab-list button:focus-visible {
+    outline-offset: -4px;
+  }
+  .code-tabs[data-ready] > .code-tab-panel > :global(pre) {
+    margin: 0;
+    border-radius: 0 0 4px 4px;
+  }
+  .code-tabs[data-ready] > .code-tab-panel .code-tab-caption {
+    display: none;
+  }
+</style>

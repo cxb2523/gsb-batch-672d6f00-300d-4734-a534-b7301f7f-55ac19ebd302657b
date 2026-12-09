@@ -1,0 +1,9 @@
+{
+	"extends": "../../tsconfig.base.json",
+	"compilerOptions": {
+		"noUnusedLocals": false,
+		"noUnusedParameters": false
+	},
+	"include": ["../../packages/core/src", "../../packages/react/src", "./**/*.ts"],
+	"exclude": []
+}

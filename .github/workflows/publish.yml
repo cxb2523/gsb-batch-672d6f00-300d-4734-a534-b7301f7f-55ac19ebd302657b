@@ -1,0 +1,112 @@
+name: Test and publish
+
+on:
+    push:
+        branches: [main]
+        paths-ignore: ['docs/**', '**.md', '**.mdx']
+    pull_request:
+        branches: [main]
+
+concurrency:
+    group: ${{ github.event_name == 'push' && 'npm-publish-main' || format('package-pr-{0}', github.event.pull_request.number) }}
+    queue: max
+
+permissions:
+    contents: read
+    pull-requests: read
+
+jobs:
+    test:
+        name: Package tests
+        runs-on: ubuntu-24.04
+        outputs:
+            package: ${{ steps.filter.outputs.package }}
+        steps:
+            - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+              if: github.event_name == 'pull_request'
+              id: filter
+              with:
+                  predicate-quantifier: some-with-excludes
+                  filters: |
+                      package:
+                        - '**'
+                        - '!docs/**'
+                        - '!**/*.md'
+                        - '!**/*.mdx'
+            - uses: actions/checkout@v6
+              if: github.event_name == 'push' || steps.filter.outputs.package == 'true'
+              with:
+                  lfs: true
+            - uses: actions/setup-node@v6
+              if: github.event_name == 'push' || steps.filter.outputs.package == 'true'
+              with:
+                  node-version: '26.13.0'
+                  cache: npm
+                  cache-dependency-path: package.json
+            - run: npm install --no-package-lock
+              if: github.event_name == 'push' || steps.filter.outputs.package == 'true'
+            - name: Get Playwright version
+              if: github.event_name == 'push' || steps.filter.outputs.package == 'true'
+              id: playwright-version
+              run: echo "version=$(node -p "require('playwright/package.json').version")" >> "$GITHUB_OUTPUT"
+            - uses: actions/cache@v4
+              if: github.event_name == 'push' || steps.filter.outputs.package == 'true'
+              with:
+                  path: ~/.cache/ms-playwright
+                  key: ${{ runner.os }}-${{ runner.arch }}-playwright-${{ steps.playwright-version.outputs.version }}-chromium
+            - name: Test package
+              if: github.event_name == 'push' || steps.filter.outputs.package == 'true'
+              run: |
+                  npx playwright install --with-deps chromium
+                  npm run lint
+                  npm run typecheck
+                  npm run test:types
+                  npm run test:attest
+                  npm run bench:types
+                  npm run test:unit
+                  npm run test:browser
+                  npm run test:visual
+            - uses: actions/upload-artifact@v4
+              if: failure()
+              with:
+                  name: visual-test-output
+                  path: tests/visual/output/
+                  if-no-files-found: ignore
+
+    consumers:
+        needs: test
+        if: github.event_name == 'push' || needs.test.outputs.package == 'true'
+        uses: ./.github/workflows/package-matrix.yml
+
+    release:
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        needs: [test, consumers]
+        runs-on: ubuntu-24.04
+        permissions:
+            contents: write
+            id-token: write
+        steps:
+            - uses: actions/checkout@v6
+              with:
+                  fetch-depth: 0
+                  persist-credentials: false
+            - uses: actions/setup-node@v6
+              with:
+                  node-version: '26.13.0'
+                  package-manager-cache: false
+            - run: npm install --no-package-lock
+            - run: npm run build
+            - run: git merge-base --is-ancestor v0.0.8 HEAD
+            - uses: actions/create-github-app-token@v2
+              id: release-token
+              with:
+                  app-id: ${{ vars.RELEASE_APP_ID }}
+                  private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+            - run: npx semantic-release
+              env:
+                  GITHUB_TOKEN: ${{ steps.release-token.outputs.token }}
+                  GIT_AUTHOR_NAME: 'offscreen-webgl-release-bot[bot]'
+                  GIT_AUTHOR_EMAIL: '362792612+offscreen-webgl-release-bot[bot]@users.noreply.github.com'
+                  GIT_COMMITTER_NAME: 'offscreen-webgl-release-bot[bot]'
+                  GIT_COMMITTER_EMAIL: '362792612+offscreen-webgl-release-bot[bot]@users.noreply.github.com'
+                  NPM_CONFIG_PROVENANCE: 'true'

@@ -1,0 +1,21 @@
+---
+interface Props {
+  id?: string;
+}
+
+const { id } = Astro.props;
+
+const previousIds: Readonly<Record<string, string | undefined>> = {
+  'props-reference': 'props',
+  'animating-uniforms': 'animation',
+  'multi-pass-rendering': 'multipass',
+  'versions-and-releases': 'versions',
+};
+
+const previousId = id ? previousIds[id] : undefined;
+---
+
+<h2 {id}>
+  {previousId && <span id={previousId} class="docs-heading-anchor" aria-hidden="true"></span>}
+  <slot />
+</h2>

@@ -1,0 +1,5 @@
+{
+	"name": "offscreen-webgl-fixture",
+	"private": true,
+	"type": "module"
+}
