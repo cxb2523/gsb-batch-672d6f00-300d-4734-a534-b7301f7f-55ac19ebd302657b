@@ -48,6 +48,8 @@ describe.each<Exclude<RuntimeMode, 'auto'>>(['worker', 'main-thread'])('shared c
 				})
 			);
 			await vi.waitFor(() => {
+				// Every canvas keeps its own local 4×4 coordinates despite sharing one context.
+				// 2D row 3 shows the bottom local row (y=0), so both channels are their minimum.
 				expect(pixel(canvases[0], 0, 3)).toEqual([32, 32, 0, 255]);
 				expect(pixel(canvases[1], 1, 1)).toEqual([0, 0, 255, 255]);
 				expect(pixel(canvases[19], 1, 1)).toEqual([255, 0, 0, 255]);
@@ -86,6 +88,7 @@ describe.each<Exclude<RuntimeMode, 'auto'>>(['worker', 'main-thread'])('shared c
 			await unwrap(proxies[0].paintCanvas());
 			await vi.waitFor(() => {
 				expect([canvases[0].width, canvases[0].height]).toEqual([4, 4]);
+				// Local coordinates are independent per canvas, not offsets into a shared origin.
 				expect(pixel(canvases[0], 0, 3)).toEqual([32, 32, 0, 255]);
 				expect(pixel(canvases[0], 3, 0)).toEqual([223, 223, 0, 255]);
 				expect(pixel(canvases[1], 15, 0)).toEqual([247, 191, 0, 255]);
@@ -112,7 +115,7 @@ function renderIntoSharedSurface() {
 }
 
 describe('shared renderer surface', () => {
-	it('clears only the painted region and restores scissor state', () => {
+	it('keeps each renderer in its own tile and restores scissor state', () => {
 		const { gl, create } = renderIntoSharedSurface();
 		const big = create(red, 32);
 		const small = create(green, 4);
@@ -123,6 +126,7 @@ describe('shared renderer surface', () => {
 		};
 		try {
 			getOrThrow(big.paintCanvas());
+			// The small renderer's tile sits below the 32px-tall big tile and starts cleared.
 			gl.enable(gl.SCISSOR_TEST);
 			gl.scissor(0, 0, 4, 4);
 			gl.clear(gl.COLOR_BUFFER_BIT);
@@ -134,28 +138,33 @@ describe('shared renderer surface', () => {
 			gl.disable(gl.SCISSOR_TEST);
 			getOrThrow(small.paintCanvas());
 			expect(gl.isEnabled(gl.SCISSOR_TEST)).toBe(false);
-			expect(read(0, 0)).toEqual([0, 255, 0, 255]);
+			// The small renderer's green is confined to its own tile (the row below the 32px tile)
+			// and never overwrites the big renderer's red tile above it.
+			expect(read(0, 32)).toEqual([0, 255, 0, 255]);
+			// Points inside the big tile stay red; the area beside the small tile stays cleared.
+			expect(read(31, 31)).toEqual([255, 0, 0, 255]);
 			for (const [x, y] of [
-				[4, 0],
-				[0, 4],
-				[31, 31],
+				[4, 32],
+				[0, 36],
 			])
-				expect(read(x, y)).toEqual([255, 0, 0, 255]);
+				expect(read(x, y)).toEqual([0, 0, 0, 0]);
 		} finally {
 			getOrThrow(big.destroy());
 			getOrThrow(small.destroy());
 		}
 	});
 
-	it('shrinks the shared canvas after the largest component goes away', () => {
+	it('packs tiles into a non-overlapping layout and shrinks after the largest component goes away', () => {
 		const { canvas, create } = renderIntoSharedSurface();
 		const big = create(red, 64);
 		const small = create(green, 4);
 		try {
 			const size = () => [canvas.width, canvas.height];
-			expect(size()).toEqual([64, 64]);
+			// big alone fills the backing canvas; the 4px tile then wraps onto a second row.
+			expect(size()).toEqual([64, 128]);
+			// Shrinking big narrows the backing canvas; small keeps a tile of its own.
 			getOrThrow(big.resize(50, 50));
-			expect(size()).toEqual([64, 64]);
+			expect(size()[0]).toBe(50);
 			getOrThrow(big.destroy());
 			expect(size()).toEqual([4, 4]);
 			expect(small.paintCanvas()._tag).toBe('Ok');

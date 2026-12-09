@@ -7,7 +7,7 @@
 import { OffscreenWebGLError } from './errors';
 import { createFrameScheduler } from './frame-scheduler';
 import { createRenderer, isRemoteMethod, type WebGLManager } from './renderer/renderer';
-import { createSurface, type Surface, type SurfaceCanvas } from './renderer/surface';
+import { createSurface, type Surface, type SurfaceCanvas, type SurfaceRegion } from './renderer/surface';
 import { err, isErr, isResult, ok, type Result } from './fx/result';
 
 export type EngineEvent = { type: 'error'; error: OffscreenWebGLError } | { type: 'context-restored' };
@@ -32,14 +32,18 @@ export interface Engine {
 
 type Output = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 
-function present(output: Output, source: SurfaceCanvas, width: number, height: number): void {
+function present(output: Output, source: SurfaceCanvas, region: SurfaceRegion): void {
+	const { x, y, width, height } = region;
 	if (output.canvas.width !== width || output.canvas.height !== height) {
 		output.canvas.width = width;
 		output.canvas.height = height;
 		output.globalCompositeOperation = 'copy';
 	}
-	// WebGL's origin is bottom-left, so the painted region sits at the bottom of the surface.
-	output.drawImage(source, 0, source.height - height, width, height, 0, 0, width, height);
+	// WebGL's origin is bottom-left; the tile's bottom-left is (x, y), so its top row in the
+	// top-left 2D source coordinate space is `surfaceHeight - y - height`. drawImage maps that row
+	// to the output's top row, which is the orientation a 2D consumer expects.
+	const sourceTop = source.height - y - height;
+	output.drawImage(source, x, sourceTop, width, height, 0, 0, width, height);
 }
 
 const defaultCanvas = (): SurfaceCanvas =>
@@ -125,9 +129,9 @@ export function createEngine({
 				width: init.width,
 				height: init.height,
 				scheduler,
-				onPaint: (width, height) => {
+				onPaint: (region) => {
 					const output = outputs.get(init.canvasId);
-					if (output) present(output, surface.value.canvas, width, height);
+					if (output) present(output, surface.value.canvas, region);
 				},
 				onError: (error) => onEvent(init.proxyId, { type: 'error', error }),
 			})

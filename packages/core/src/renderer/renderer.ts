@@ -15,7 +15,7 @@ import {
 	type WebGLUniformName,
 } from '../uniforms';
 import { all, err, isErr, ok, unit, type Result } from '../fx/result';
-import type { Surface, SurfaceClaim } from './surface';
+import type { Surface, SurfaceClaim, SurfaceRegion } from './surface';
 import {
 	compileShader,
 	createFramebuffer,
@@ -99,8 +99,8 @@ export interface RendererStats {
 export interface RendererOptions {
 	width?: number;
 	height?: number;
-	/** Called after every successful paint with the painted size. */
-	onPaint?: (width: number, height: number) => void;
+	/** Called after every successful paint with the tile that was painted. */
+	onPaint?: (region: SurfaceRegion) => void;
 	/** Receives asynchronous failures from scheduled paints. */
 	onError?: (error: OffscreenWebGLError) => void;
 	scheduler?: FrameScheduler;
@@ -141,7 +141,10 @@ interface Program {
 	readonly resolution?: UniformSlot;
 	readonly time?: UniformSlot;
 	readonly frame?: UniformSlot;
+	/** Present only when the shader reads `gl_FragCoord`, so it can be made tile-local. */
+	readonly tileOffset?: UniformSlot;
 	appliedSize?: readonly [number, number];
+	appliedRegion?: { x: number; y: number };
 }
 
 interface Compiled {
@@ -153,6 +156,35 @@ interface Compiled {
 function findSlot(slots: Map<string, UniformSlot>, name: string, ...types: number[]): UniformSlot | undefined {
 	const slot = slots.get(name);
 	return slot && !slot.isArray && types.includes(slot.type) ? slot : undefined;
+}
+
+/**
+ * Renderer-owned tile offset, in a namespace that cannot collide with a user uniform. Never exposed
+ * through the public uniform API; set automatically from the renderer's tile before each draw.
+ */
+const TILE_OFFSET = 'owgl_tile_offset';
+const LOCAL_FRAG_COORD = 'owgl_local_frag_coord';
+
+/**
+ * Makes `gl_FragCoord` local to a renderer's tile. On a shared surface every renderer draws into a
+ * viewport offset by its tile, so the built-in `gl_FragCoord` is in surface coordinates. We inject
+ * a renderer-owned vec2 offset uniform and a function macro that subtracts it, leaving user shaders
+ * to keep writing `gl_FragCoord` as if they owned the whole canvas. Returns the source untouched
+ * when it never reads `gl_FragCoord`. No `main` rewriting is needed: the macro expands to a function
+ * call that reads the genuine built-in before any shadowing takes effect.
+ */
+function withLocalFragCoord(source: string): string {
+	if (!source.includes('gl_FragCoord')) return source;
+	const versionMatch = source.match(/^[ \t]*(#[ \t]*version[^\n]*\n)/);
+	const header = versionMatch?.[1] ?? '';
+	const body = versionMatch ? source.slice(header.length) : source;
+	const prelude =
+		`uniform highp vec2 ${TILE_OFFSET};\n` +
+		`highp vec4 ${LOCAL_FRAG_COORD}() {\n` +
+		`\treturn vec4(gl_FragCoord.xy - ${TILE_OFFSET}, gl_FragCoord.z, gl_FragCoord.w);\n` +
+		`}\n` +
+		`#define gl_FragCoord ${LOCAL_FRAG_COORD}()\n`;
+	return `${header}${prelude}${body}`;
 }
 
 type VertexFor = (fragment: string) => Result<WebGLShader, OffscreenWebGLError>;
@@ -169,7 +201,7 @@ function compileGroups(gl: GL, vertexFor: VertexFor, sources: string[][], urls?:
 		shaders.push([]);
 		for (let pass = 0; pass < sources[group].length; pass++) {
 			const details = detailsFor(multipass, group, pass, urls?.[group]?.[pass]);
-			const shader = compileShader(gl, gl.FRAGMENT_SHADER, sources[group][pass], details);
+			const shader = compileShader(gl, gl.FRAGMENT_SHADER, withLocalFragCoord(sources[group][pass]), details);
 			if (isErr(shader)) return (release(), shader);
 			shaders[group].push(shader.value);
 			const vertex = vertexFor(sources[group][pass]);
@@ -184,6 +216,7 @@ function compileGroups(gl: GL, vertexFor: VertexFor, sources: string[][], urls?:
 				resolution: findSlot(slots, 'u_resolution', gl.FLOAT_VEC2),
 				time: findSlot(slots, 'u_time', gl.FLOAT),
 				frame: findSlot(slots, 'u_frame', gl.FLOAT, gl.INT, gl.UNSIGNED_INT),
+				tileOffset: findSlot(slots, TILE_OFFSET, gl.FLOAT_VEC2),
 			});
 		}
 	}
@@ -235,9 +268,32 @@ export function createRenderer(surface: Surface, options: RendererOptions = {}):
 	let frame = 0;
 	let frameInterval = 1000 / DEFAULT_FRAME_RATE;
 	let frameTask: FrameTask | null = null;
+	/** One-shot refresh after a surface reflow; kept separate from the recurring animation loop. */
+	let repaintTask: FrameTask | null = null;
 	let reportedPaintError: string | null = null;
 	let readStream: (() => UniformRecord | null) | null = null;
-	const claim: SurfaceClaim = surface.claim({ width: size[0], height: size[1], active: false });
+	/** This renderer's private tile in the shared backing canvas. */
+	let region: SurfaceRegion = { x: 0, y: 0, width: size[0], height: size[1] };
+	/** Set when the tile moves or the backing canvas is reallocated, so the next frame repaints it. */
+	let needsRepaint = false;
+	/** False until the surface reports the claim's first activation (its first real tile). */
+	let tileAssigned = false;
+	const claim: SurfaceClaim = surface.claim({ width: size[0], height: size[1], active: false }, (next, reallocated) => {
+		region = next;
+		if (!tileAssigned) {
+			tileAssigned = true;
+			return;
+		}
+		needsRepaint = true;
+		if (reallocated) {
+			// The backing canvas was just reallocated: its drawing buffer is gone, so repaint this
+			// tile synchronously instead of waiting for a scheduled frame that may never come.
+			const result = paintCanvas();
+			if (isErr(result)) reportPaintError(result.error);
+		} else {
+			scheduleRepaint();
+		}
+	});
 
 	const isLost = () => destroyed || gl.isContextLost();
 	const usesPingPong = () => !!sources.fragment && isMultipass(sources.fragment.sources);
@@ -385,6 +441,11 @@ export function createRenderer(surface: Surface, options: RendererOptions = {}):
 			setUniform(gl, program.resolution, size);
 			program.appliedSize = size;
 		}
+		// Keep gl_FragCoord local to the tile; re-upload only after a reflow moves this renderer.
+		if (program.tileOffset && (program.appliedRegion?.x !== region.x || program.appliedRegion?.y !== region.y)) {
+			setUniform(gl, program.tileOffset, [region.x, region.y]);
+			program.appliedRegion = { x: region.x, y: region.y };
+		}
 		if (program.time) setUniform(gl, program.time, time);
 		if (program.frame) setUniform(gl, program.frame, frame);
 	};
@@ -402,15 +463,18 @@ export function createRenderer(surface: Surface, options: RendererOptions = {}):
 
 	/**
 	 * Every pass but the last renders into `pong` and then swaps, so the next pass samples the
-	 * previous output from texture unit 0. The very last pass renders to the surface.
+	 * previous output from texture unit 0. Those off-screen passes use the framebuffer's full
+	 * viewport and are never clipped; only the final pass draws into this renderer's tile, where the
+	 * scissor keeps the draw inside the tile on the shared surface.
 	 */
 	const renderPasses = (compiled: Compiled, time: number) => {
 		const [width, height] = size;
 		const passes = compiled.programs;
 		let [ping, pong] = gpu.framebuffers ?? [];
-		passes.forEach((program, index) => {
-			gl.bindFramebuffer(gl.FRAMEBUFFER, index === passes.length - 1 ? null : (pong?.framebuffer ?? null));
-			gl.viewport(0, 0, width, height);
+		const drawPass = (program: (typeof passes)[number], index: number) => {
+			const last = index === passes.length - 1;
+			gl.bindFramebuffer(gl.FRAMEBUFFER, last ? null : (pong?.framebuffer ?? null));
+			gl.viewport(last ? region.x : 0, last ? region.y : 0, width, height);
 			gl.clear(gl.COLOR_BUFFER_BIT);
 			gl.useProgram(program.handle);
 			bindQuad(program.handle);
@@ -419,29 +483,37 @@ export function createRenderer(surface: Surface, options: RendererOptions = {}):
 			gl.bindTexture(gl.TEXTURE_2D, ping?.texture ?? null);
 			gl.drawArrays(gl.TRIANGLE_FAN, 0, 4);
 			[ping, pong] = [pong, ping];
+		};
+		passes.forEach((program, index) => {
+			if (index === passes.length - 1) withScissor(gl, region.x, region.y, width, height, () => drawPass(program, index));
+			else drawPass(program, index);
 		});
 	};
 
 	const paintCanvas = (): Outcome => {
-		if (pausedAt !== null) return unit;
 		consumeUniformStream();
 		const compiled = gpu.compiled;
 		if (isLost() || !compiled) return unit;
+		// A paused renderer only repaints to keep its tile valid after a surface reflow; its clock
+		// and frame counter stay frozen, so `u_time`/`u_frame` resume exactly where they stopped.
+		if (pausedAt !== null && !needsRepaint) return unit;
 		if (usesPingPong() && !gpu.framebuffers) {
 			const result = setupPingPongBuffers();
 			if (isErr(result)) return result;
 		}
 		const start = performance.now();
 		const time = (start - (startedAt ?? start)) / 1000;
-		if (surface.canvas.width < size[0] || surface.canvas.height < size[1]) surface.fit();
-		withScissor(gl, size[0], size[1], () => renderPasses(compiled, time));
-		options.onPaint?.(size[0], size[1]);
-		startedAt ??= start;
-		frame++;
-		const elapsed = performance.now() - start;
-		stats.paints++;
-		stats.paintMs += elapsed;
-		stats.maxPaintMs = Math.max(stats.maxPaintMs, elapsed);
+		renderPasses(compiled, time);
+		options.onPaint?.(region);
+		if (pausedAt === null) {
+			startedAt ??= start;
+			frame++;
+			const elapsed = performance.now() - start;
+			stats.paints++;
+			stats.paintMs += elapsed;
+			stats.maxPaintMs = Math.max(stats.maxPaintMs, elapsed);
+		}
+		needsRepaint = false;
 		return unit;
 	};
 
@@ -450,7 +522,7 @@ export function createRenderer(surface: Surface, options: RendererOptions = {}):
 	const onFrame = () => {
 		if (isLost()) return;
 		try {
-			if (!consumeUniformStream() && !gpu.compiled?.animated) return;
+			if (!needsRepaint && !consumeUniformStream() && !gpu.compiled?.animated) return;
 			const result = paintCanvas();
 			if (isErr(result)) reportPaintError(result.error);
 		} catch (cause) {
@@ -459,11 +531,26 @@ export function createRenderer(surface: Surface, options: RendererOptions = {}):
 	};
 
 	const syncFrameTask = () => {
-		if (destroyed || pausedAt !== null || !quadRequested || !gpu.compiled || (!readStream && !gpu.compiled.animated)) {
+		const shouldRun = !destroyed && pausedAt === null && quadRequested && !!gpu.compiled && (!!readStream || gpu.compiled.animated);
+		if (!shouldRun) {
 			frameTask?.cancel();
 			frameTask = null;
 		} else if (frameTask) frameTask.interval = frameInterval;
 		else frameTask = scheduler.schedule(frameInterval, onFrame);
+	};
+
+	/**
+	 * Asks for a one-off paint on the next frame after a surface reflow. A live renderer already
+	 * has a recurring task whose next tick picks up the dirty flag, so nothing is scheduled here;
+	 * a paused renderer paints through its explicit `resize`/`resume`/`restore` paths. The only
+	 * case needing a dedicated task is a static, unpaused renderer with no recurring loop.
+	 */
+	const scheduleRepaint = () => {
+		if (destroyed || isLost() || !gpu.compiled || pausedAt !== null || frameTask || repaintTask) return;
+		repaintTask = scheduler.schedule(0, () => {
+			repaintTask = null;
+			onFrame();
+		});
 	};
 
 	// ── Public API ──
@@ -514,13 +601,16 @@ export function createRenderer(surface: Surface, options: RendererOptions = {}):
 		paintCanvas,
 
 		resize(width, height) {
-			if (size[0] !== width || size[1] !== height) size = [width, height];
-			syncClaim();
-			surface.fit();
-			if (usesPingPong() && !isLost()) {
-				const result = setupPingPongBuffers();
-				if (isErr(result)) return result;
+			if (size[0] !== width || size[1] !== height) {
+				size = [width, height];
+				region = { ...region, width, height };
+				syncClaim();
+				if (usesPingPong() && !isLost()) {
+					const result = setupPingPongBuffers();
+					if (isErr(result)) return result;
+				}
 			}
+			needsRepaint = true;
 			return paintCanvas();
 		},
 
@@ -565,6 +655,9 @@ export function createRenderer(surface: Surface, options: RendererOptions = {}):
 				if (isErr(result)) return result;
 			}
 			reportedPaintError = null;
+			// A paused renderer skips ordinary paints, but its rebuilt resources must still produce
+			// a frame immediately so the restored canvas shows the frozen image without waiting.
+			needsRepaint = true;
 			return paintCanvas();
 		},
 
@@ -580,6 +673,8 @@ export function createRenderer(surface: Surface, options: RendererOptions = {}):
 			destroyed = true;
 			readStream = null;
 			syncFrameTask();
+			repaintTask?.cancel();
+			repaintTask = null;
 			const lost = gl.isContextLost();
 			claim.release();
 			if (lost) return unit;

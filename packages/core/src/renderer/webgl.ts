@@ -129,12 +129,15 @@ export function setUniform(gl: GL, slot: UniformSlot, value: number | boolean | 
 	set(gl, slot.location, data);
 }
 
-/** Runs `draw` with the scissor test restricted to the given size, then restores the previous state. */
-export function withScissor<A>(gl: GL, width: number, height: number, draw: () => A): A {
+/**
+ * Runs `draw` with the scissor test restricted to the given region, then restores the previous
+ * state. The region offset lets each renderer paint only its own tile of a shared surface.
+ */
+export function withScissor<A>(gl: GL, x: number, y: number, width: number, height: number, draw: () => A): A {
 	const enabled = gl.isEnabled(gl.SCISSOR_TEST);
 	const box = gl.getParameter(gl.SCISSOR_BOX) as Int32Array;
 	gl.enable(gl.SCISSOR_TEST);
-	gl.scissor(0, 0, width, height);
+	gl.scissor(x, y, width, height);
 	try {
 		return draw();
 	} finally {
