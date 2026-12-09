@@ -1,0 +1,15 @@
+node_modules
+.DS_Store
+dist
+pkg
+coverage
+.turbo
+*.log
+*.tsbuildinfo
+packages/**/dist
+apps/**/.next
+next-env.d.ts
+crates/**/target
+!crates/rvello/pkg/
+!crates/rvello/pkg/**
+.vercel

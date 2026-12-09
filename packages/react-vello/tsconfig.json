@@ -1,0 +1,14 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "dist",
+    "declaration": true,
+    "declarationMap": true,
+    "noEmit": false,
+    "composite": true,
+    "rootDir": "src",
+    "allowImportingTsExtensions": false,
+    "strictNullChecks": true
+  },
+  "include": ["src"]
+}

@@ -1,0 +1,136 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef } from "react";
+import {
+  Canvas,
+  type CanvasContext,
+  Group,
+  type NodeRef,
+  Rect,
+  type RectProps,
+} from "react-vello";
+
+import { useCompare } from "@/components/compare/compare-context";
+import { VelloSurface, type VelloScene } from "@/components/vello-surface";
+import {
+  getParticlePulse,
+  getParticleRadius,
+  useParticleSimulation,
+} from "@/lib/particles";
+import { CANVAS_BG, getParticleColor } from "@/lib/scene-colors";
+
+type MutableRectNode = NodeRef & { props: RectProps };
+
+export function VelloField() {
+  const { particleCount, reportFps } = useCompare();
+  const onFps = useCallback(
+    (fps: number) => reportFps("react-vello", fps),
+    [reportFps]
+  );
+
+  const scene = useCallback(
+    ({ width, height, context }: VelloScene) => (
+      <VelloParticleField
+        context={context}
+        height={height}
+        onFps={onFps}
+        particleCount={particleCount}
+        width={width}
+      />
+    ),
+    [particleCount, onFps]
+  );
+
+  return (
+    <VelloSurface
+      label={`Particle field of ${particleCount.toLocaleString()} points rendered with Vello`}
+      scene={scene}
+    />
+  );
+}
+
+function VelloParticleField({
+  width,
+  height,
+  particleCount,
+  onFps,
+  context,
+}: {
+  width: number;
+  height: number;
+  particleCount: number;
+  onFps: (fps: number) => void;
+  context?: CanvasContext;
+}) {
+  const nodeRefs = useRef<Array<MutableRectNode | null>>([]);
+  const particleKeys = useMemo(
+    () =>
+      Array.from({ length: particleCount }, (_, index) => `particle-${index}`),
+    [particleCount]
+  );
+  const contextRef = useRef<CanvasContext | null>(context ?? null);
+
+  useEffect(() => {
+    nodeRefs.current.length = particleCount;
+  }, [particleCount]);
+
+  useEffect(() => {
+    contextRef.current = context ?? null;
+  }, [context]);
+
+  useParticleSimulation({
+    width,
+    height,
+    particleCount,
+    onFps,
+    onFrame: ({ particles, timeSeconds }) => {
+      // Mutate scene node props directly to avoid per-frame React reconciliation.
+      const nodes = nodeRefs.current;
+      for (let i = 0; i < particles.length; i += 1) {
+        const particle = particles[i];
+        if (!particle) {
+          continue;
+        }
+        const node = nodes[i];
+        if (!node) {
+          continue;
+        }
+        const pulse = getParticlePulse(timeSeconds, particle.twinkle);
+        const radius = getParticleRadius(particle, pulse);
+        const props = node.props;
+        const origin = props.origin as [number, number] | undefined;
+        const size = props.size as [number, number] | undefined;
+        if (origin) {
+          origin[0] = particle.x - radius;
+          origin[1] = particle.y - radius;
+        }
+        if (size) {
+          size[0] = radius * 2;
+          size[1] = radius * 2;
+        }
+        props.opacity = particle.opacity * pulse;
+      }
+      contextRef.current?.requestFrame();
+    },
+  });
+
+  return (
+    <Canvas backgroundColor={CANVAS_BG} height={height} width={width}>
+      <Group listening={false}>
+        {particleKeys.map((key, index) => (
+          <Rect
+            fill={{ kind: "solid", color: getParticleColor(index) }}
+            key={key}
+            opacity={0}
+            origin={[0, 0]}
+            radius={999}
+            ref={(node: NodeRef | null) => {
+              nodeRefs.current[index] = node as MutableRectNode | null;
+            }}
+            size={[1, 1]}
+          />
+        ))}
+      </Group>
+    </Canvas>
+  );
+}

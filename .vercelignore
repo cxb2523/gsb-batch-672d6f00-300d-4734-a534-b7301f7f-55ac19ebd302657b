@@ -1,0 +1,10 @@
+.git
+.turbo
+.vercel
+*.log
+node_modules
+**/node_modules
+dist
+packages/**/dist
+apps/**/.next
+crates/**/target
