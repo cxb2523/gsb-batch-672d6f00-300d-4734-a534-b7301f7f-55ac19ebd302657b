@@ -48,6 +48,8 @@
                 try {
                     player = new WebGPUPlayer(buffer);
                     await player.load(canvas);
+                    // Run the recording's setup once so the first step/execute starts from the base state.
+                    await player.resetForPlayback();
                 } catch (e) {
                     log("Error loading: " + e.message);
                     return;
@@ -59,15 +61,26 @@
                 log(`Loaded: ${player.getInitCommandCount()} init commands, ${player.getFrameCount()} frame(s), ${player.getCommandCount()} frame commands.`);
             });
 
+            function logSkipped() {
+                if (!player || typeof player.getIssues !== "function") { return; }
+                const issues = player.getIssues();
+                if (issues.length > 0) {
+                    const last = issues[issues.length - 1];
+                    log(`  (compatibility) ${issues.length} command(s) skipped; latest: ${last.method || "?"} on ${last.object == null ? "<none>" : last.object} — ${last.reason}`);
+                }
+            }
+
             document.getElementById("playAll").addEventListener("click", async () => {
                 await player.executeAll();
                 log("executeAll() done.");
+                logSkipped();
             });
 
             document.getElementById("execTo").addEventListener("click", async () => {
                 cursor = parseInt(cmdIndexEl.value, 10) || 0;
                 await player.executeToCommand(cursor);
                 log(`executeToCommand(${cursor})`);
+                logSkipped();
             });
 
             document.getElementById("stepFwd").addEventListener("click", async () => {
@@ -75,6 +88,7 @@
                 cmdIndexEl.value = cursor;
                 await player.executeToCommand(cursor);
                 log(`step -> ${cursor}: ${describe(cursor)}`);
+                logSkipped();
             });
 
             document.getElementById("stepBack").addEventListener("click", async () => {
@@ -82,6 +96,7 @@
                 cmdIndexEl.value = cursor;
                 await player.executeToCommand(cursor);
                 log(`step -> ${cursor}: ${describe(cursor)}`);
+                logSkipped();
             });
 
             document.getElementById("info").addEventListener("click", () => {
