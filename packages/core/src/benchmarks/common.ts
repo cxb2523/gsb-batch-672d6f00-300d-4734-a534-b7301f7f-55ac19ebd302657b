@@ -1,7 +1,7 @@
 import type { GpuContext } from '../gpu/context.ts';
 import type { KernelHarness, MeasurementConfig, WorkKnob } from '../gpu/benchmarkRunner.ts';
 import type { GeneratedData } from '../data/generate.ts';
-import type { BenchmarkCategory, BenchmarkResult, MetricDef } from '../types.ts';
+import type { BenchmarkCategory, BenchmarkResult, Degradation, MetricDef } from '../types.ts';
 
 /** Shared metric definitions. `key` is what a JSON export would key the value by, stable across every benchmark that reports it. */
 export const FLOPS_METRIC: MetricDef = { key: 'flops', unit: 'FLOP', name: 'Floating-point ops' };
@@ -68,6 +68,20 @@ export type PreparedBenchmark =
       harness: KernelHarness;
       /** For kernels with a work knob: the metadata (problem size, FLOPs, bytes per op) at a given work setting. */
       metaAtWork?: (work: number) => BenchmarkMeta;
+      /**
+       * Set when the kernel runs through a reduced-capability fallback
+       * (e.g. emulated filtering without `float32-filterable`). Stamped onto
+       * every result row for the kernel so the degradation stays visible
+       * alongside the numbers.
+       */
+      degraded?: Degradation;
+      /**
+       * Releases the GPU resources this preparation owns (textures, buffers,
+       * samplers). Must be idempotent: the suite calls it after every run and
+       * a preparation may already have cleaned itself up. Kernels without
+       * exclusive resources can leave it unset.
+       */
+      release?: () => void;
     }
   | { kind: 'skipped'; result: BenchmarkResult };
 
@@ -78,6 +92,8 @@ export interface PrepareKernelOptions extends HarnessConfig, BenchmarkMeta {
   bindGroup: GPUBindGroup;
   work?: WorkKnob;
   metaAtWork?: (work: number) => BenchmarkMeta;
+  degraded?: Degradation;
+  release?: () => void;
 }
 
 /** Packages a built pipeline/bind group as a kernel the sampling scheduler can measure. */
@@ -93,6 +109,8 @@ export function prepareKernelBenchmark(opts: PrepareKernelOptions): PreparedBenc
       amountPerOp: opts.amountPerOp,
     },
     metaAtWork: opts.metaAtWork,
+    degraded: opts.degraded,
+    release: opts.release,
     harness: {
       device: ctx.device,
       useTimestamps: ctx.info.supportsTimestampQuery,

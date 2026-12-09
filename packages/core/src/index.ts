@@ -11,6 +11,7 @@ export type {
   TimingMethod,
   SamplingStopReason,
   MetricDef,
+  Degradation,
 } from './types.ts';
 export { computeStats, isBestStable, isThrottled, tQuantile975 } from './stats.ts';
 export type { BestStableOptions } from './stats.ts';

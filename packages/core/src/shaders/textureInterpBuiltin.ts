@@ -5,7 +5,10 @@
  * like scrolling slowly across a magnified texture). The GPU's texture unit
  * (its fixed-function bilinear-filtering hardware) does the interpolation
  * via `textureSampleLevel`. Needs the `float32-filterable` feature — linear
- * filtering of 32-bit float textures isn't core WebGPU.
+ * filtering of 32-bit float textures isn't core WebGPU. On a device without
+ * it, the benchmark swaps in the software-emulated
+ * {@link textureInterpBuiltinEmulatedWgsl} and flags the row as degraded
+ * rather than skipping the comparison entirely.
  */
 export const textureInterpBuiltinWgsl = /* wgsl */ `
 struct Params {

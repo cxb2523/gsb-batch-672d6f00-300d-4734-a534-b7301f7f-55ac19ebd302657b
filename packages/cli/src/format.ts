@@ -28,9 +28,12 @@ export function formatTable(results: BenchmarkResult[], defs: readonly Benchmark
   return results
     .map((r) => {
       const unit = defs.find((d) => d.id === r.id)?.metric.unit ?? '';
+      // A degraded row still measured valid work, so the rate is shown; the
+      // suffix keeps the reduced-capability path visible next to the number.
+      const degradedSuffix = r.degraded ? chalk.hex('#8a5a00')(` (degraded: ${r.degraded.code})`) : '';
       const value =
         r.status === 'ok' && r.metricValue !== undefined
-          ? chalk.green(formatRate(r.metricValue, unit))
+          ? `${chalk.green(formatRate(r.metricValue, unit))}${degradedSuffix}`
           : r.status === 'skipped'
             ? chalk.yellow(`skipped: ${r.message ?? ''}`)
             : chalk.red(`${r.status}: ${r.message ?? ''}`);

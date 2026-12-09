@@ -223,7 +223,7 @@ export const BENCHMARKS: readonly BenchmarkDefinition[] = [
     id: 'texture-interp-builtin',
     label: 'texture interp (built-in)',
     description:
-      'Each thread does a straight-line "zoom in" scan across a small rgba32float texture, advancing a quarter of a texel per sample (most samples land between the same or adjacent texel pair). The GPU\'s texture-filtering hardware does the bilinear interpolation via textureSampleLevel. Needs the "float32-filterable" device feature.',
+      'Each thread does a straight-line "zoom in" scan across a small rgba32float texture, advancing a quarter of a texel per sample (most samples land between the same or adjacent texel pair). The GPU\'s texture-filtering hardware does the bilinear interpolation via textureSampleLevel. On a device without the "float32-filterable" feature it runs an in-shader emulation of the same interpolation and the result row is flagged as degraded instead of being skipped.',
     source: textureInterpBuiltinWgsl,
     category: 'bandwidth',
     metric: BYTES_METRIC,

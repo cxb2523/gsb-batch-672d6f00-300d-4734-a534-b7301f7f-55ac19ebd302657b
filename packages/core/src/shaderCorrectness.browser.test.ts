@@ -7,6 +7,7 @@ import { scatterWriteWgsl } from './shaders/scatterWrite.ts';
 import { prepareScatterWrite } from './benchmarks/streamBandwidth.ts';
 import { generateMatVecData } from './data/generate.ts';
 import { textureInterpBuiltinWgsl } from './shaders/textureInterpBuiltin.ts';
+import { textureInterpBuiltinEmulatedWgsl } from './shaders/textureInterpBuiltinEmulated.ts';
 import { textureInterpManualWgsl } from './shaders/textureInterpManual.ts';
 import { BENCHMARKS } from './catalog.ts';
 
@@ -128,9 +129,19 @@ for (const precision of ['f32', 'f16']) {
   }
 }
 
-for (const builtin of [false, true]) {
-  test(`${builtin ? 'sampled' : 'manual'} texture interpolation matches repeat-wrapped CPU reference`, async (t) => {
-    if (builtin && !ctx.info.supportsFloat32Filterable) t.skip();
+// All three sampling variants — hardware filtering, its no-feature emulation,
+// and the fully manual kernel — must match the same repeat-wrapped CPU
+// reference. The hardware variant is skipped only when the device genuinely
+// lacks float32-filterable; the emulated variant runs on every device.
+const textureVariants = [
+  { name: 'manual', wgsl: textureInterpManualWgsl, needsFilterable: false, usesSampler: false },
+  { name: 'emulated', wgsl: textureInterpBuiltinEmulatedWgsl, needsFilterable: false, usesSampler: false },
+  { name: 'sampled', wgsl: textureInterpBuiltinWgsl, needsFilterable: true, usesSampler: true },
+] as const;
+
+for (const variant of textureVariants) {
+  test(`${variant.name} texture interpolation matches repeat-wrapped CPU reference`, async (t) => {
+    if (variant.needsFilterable && !ctx.info.supportsFloat32Filterable) t.skip();
     // 32 phases across 8 texels cover seams, exact centers and quarter weights.
     // 33 threads additionally exercise non-exact fractions and a partial group.
     for (const threads of [32, 33]) {
@@ -141,12 +152,19 @@ for (const builtin of [false, true]) {
       const output = createStorageBuffer(ctx.device, new Float32Array(threads + 1).fill(-99));
       const sampler = ctx.device.createSampler({ minFilter: 'linear', magFilter: 'linear', addressModeU: 'repeat' });
       const extra: GPUBindGroupEntry[] = [{ binding: 1, resource: texture.createView() }];
-      if (builtin) extra.push({ binding: 2, resource: sampler });
-      extra.push({ binding: builtin ? 3 : 2, resource: { buffer: output } });
+      if (variant.usesSampler) {
+        extra.push({ binding: 2, resource: sampler });
+        extra.push({ binding: 3, resource: { buffer: output } });
+      } else if (variant.name === 'emulated') {
+        // Emulated built-in mirrors the hardware kernel's binding 3 output.
+        extra.push({ binding: 3, resource: { buffer: output } });
+      } else {
+        extra.push({ binding: 2, resource: { buffer: output } });
+      }
       try {
         for (const iterations of [1, 16, 256]) {
           ctx.device.queue.writeBuffer(params, 0, new Uint32Array([threads, iterations, width]));
-          await dispatch(builtin ? textureInterpBuiltinWgsl : textureInterpManualWgsl, [params], 1, extra);
+          await dispatch(variant.wgsl, [params], 1, extra);
           const result = await readFloat32(ctx.device, output, threads + 1);
           for (let idx = 0; idx < threads; idx++) {
             let expected = 0;
@@ -162,8 +180,10 @@ for (const builtin of [false, true]) {
               }
             }
             // Filtering weights may have limited precision; use a per-sample
-            // tolerance for hardware filtering, tighter for manual arithmetic.
-            expect(Math.abs(result[idx]! - expected)).toBeLessThan(iterations * (builtin ? 0.005 : 0.00001));
+            // tolerance for hardware filtering, tighter for software arithmetic.
+            expect(Math.abs(result[idx]! - expected)).toBeLessThan(
+              iterations * (variant.usesSampler ? 0.005 : 0.00001),
+            );
           }
           expect(result[threads]).toBe(-99);
         }
@@ -175,6 +195,41 @@ for (const builtin of [false, true]) {
     }
   });
 }
+
+test('manual and emulated kernels agree sample-for-sample, including over the seam', async () => {
+  // A 4-texel texture with a deliberate edge contrast makes any clamp-to-edge
+  // seam bug visible: the width-1 -> 0 wrap mixes two very different values.
+  const width = 4;
+  const texels = Float32Array.from({ length: width * 4 }, (_, i) => (i % 4 === 0 ? 0.9 : -0.9));
+  const threads = 64;
+  const iterations = 64;
+  const texture = createFloat32Texture(ctx.device, texels, width);
+  const params = createUniformBuffer(ctx.device, new Uint32Array([threads, iterations, width]));
+  const manualOut = createStorageBuffer(ctx.device, new Float32Array(threads).fill(Number.NaN));
+  const emulatedOut = createStorageBuffer(ctx.device, new Float32Array(threads).fill(Number.NaN));
+  try {
+    await dispatch(textureInterpManualWgsl, [params], 1, [
+      { binding: 1, resource: texture.createView() },
+      { binding: 2, resource: { buffer: manualOut } },
+    ]);
+    await dispatch(textureInterpBuiltinEmulatedWgsl, [params], 1, [
+      { binding: 1, resource: texture.createView() },
+      { binding: 3, resource: { buffer: emulatedOut } },
+    ]);
+    const manual = await readFloat32(ctx.device, manualOut, threads);
+    const emulated = await readFloat32(ctx.device, emulatedOut, threads);
+    for (let idx = 0; idx < threads; idx++) {
+      expect(Number.isFinite(manual[idx])).toBe(true);
+      // Identical WGSL math on the same data: bit-for-bit, not just close.
+      expect(emulated[idx]).toBe(manual[idx]);
+    }
+  } finally {
+    params.destroy();
+    manualOut.destroy();
+    emulatedOut.destroy();
+    texture.destroy();
+  }
+});
 
 // Broad numerical smoke coverage complements the detailed references above.
 // This intentionally runs in Vitest only: no readback in timed benchmarks.

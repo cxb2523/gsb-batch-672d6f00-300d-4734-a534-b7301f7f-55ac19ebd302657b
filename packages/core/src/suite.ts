@@ -13,7 +13,7 @@ import {
   type PreparedBenchmark,
 } from './benchmarks/common.ts';
 import { BENCHMARKS } from './catalog.ts';
-import type { BenchmarkResult, SuiteOptions } from './types.ts';
+import type { BenchmarkResult, Degradation, SuiteOptions } from './types.ts';
 
 export type {
   BenchmarkResult,
@@ -25,6 +25,7 @@ export type {
   SamplingStopReason,
   SuiteProgressEvent,
   MetricDef,
+  Degradation,
 } from './types.ts';
 export { computeStats } from './stats.ts';
 export { BENCHMARKS } from './catalog.ts';
@@ -38,6 +39,10 @@ interface ScheduledKernel {
   meta: BenchmarkMeta;
   sampler: KernelSampler;
   metaAtWork?: (work: number) => BenchmarkMeta;
+  /** Carried onto every result row when the kernel took a degraded fallback path. */
+  degraded?: Degradation;
+  /** Releases the kernel's owned GPU resources once the run is over; idempotent. */
+  release?: () => void;
 }
 
 /**
@@ -103,8 +108,12 @@ export async function* runSuite(options: SuiteOptions = {}): AsyncGenerator<Benc
       meta: prepared.meta,
       sampler: new KernelSampler(prepared.harness),
       metaAtWork: prepared.metaAtWork,
+      degraded: prepared.degraded,
+      release: prepared.release,
     });
-    yield rowFromMeta(prepared.meta);
+    const runningRow = rowFromMeta(prepared.meta);
+    if (prepared.degraded) runningRow.degraded = prepared.degraded;
+    yield runningRow;
   }
 
   // Phase 2: sample in catalog order. `runSampling` pushes updates
@@ -129,7 +138,13 @@ export async function* runSuite(options: SuiteOptions = {}): AsyncGenerator<Benc
     onProgress: options.onProgress,
     onUpdate: (state) => push(resultFromState(byId.get(state.id)!, state)),
   }).finally(() => {
-    for (const k of scheduled) k.sampler.destroy();
+    // Samplers own nothing (the timer is shared per device), but each
+    // preparation owns textures/buffers/samplers: release them so a process
+    // that runs several suites on one device doesn't accumulate GPU memory.
+    for (const k of scheduled) {
+      k.sampler.destroy();
+      k.release?.();
+    }
   });
   let done = false;
   void run.then(
@@ -176,9 +191,14 @@ function resultFromState(kernel: ScheduledKernel, state: SampleStateSnapshot): B
   const { sampler } = kernel;
   // Once calibrated, the problem size (and so FLOPs per op) is whatever the sampler settled on.
   const meta = kernel.metaAtWork && sampler.work !== undefined ? kernel.metaAtWork(sampler.work) : kernel.meta;
-  if (state.error !== undefined) return errorResult(meta, state.error);
+  if (state.error !== undefined) {
+    const row = errorResult(meta, state.error);
+    if (kernel.degraded) row.degraded = kernel.degraded;
+    return row;
+  }
 
   const row = rowFromMeta(meta);
+  if (kernel.degraded) row.degraded = kernel.degraded;
   row.status = state.stopReason ? 'ok' : 'running';
   row.innerIterations = sampler.innerIterations;
   row.timingMethod = sampler.timingMethod;

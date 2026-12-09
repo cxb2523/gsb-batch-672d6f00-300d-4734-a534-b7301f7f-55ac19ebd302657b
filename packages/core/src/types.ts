@@ -31,6 +31,19 @@ export type BenchmarkCategory = 'bandwidth' | 'compute' | 'algorithm';
 export type BenchmarkStatus = 'running' | 'ok' | 'skipped' | 'error';
 
 /**
+ * Records that an `ok` row was produced through a reduced-capability path
+ * rather than the benchmark's preferred one. The benchmark still ran and its
+ * numbers are valid, but they must not be read as if the preferred path had
+ * been available — e.g. a software-emulated filter on a device without
+ * `float32-filterable`. A stable machine-readable `code` joins a human
+ * explanation in `message`.
+ */
+export interface Degradation {
+  code: string;
+  message: string;
+}
+
+/**
  * Identifies what a benchmark's throughput number counts. `key` is a
  * JSON-safe id shared by every benchmark that measures the same kind of
  * thing (so it's stable to key off, not unique per-benchmark); `unit` is
@@ -60,6 +73,12 @@ export interface BenchmarkResult {
   category: BenchmarkCategory;
   status: BenchmarkStatus;
   message?: string;
+  /**
+   * Present when the row is `ok` but was measured through a degraded
+   * fallback path (see {@link Degradation}). Undefined for the normal,
+   * full-capability path; never set on `skipped` or `error` rows.
+   */
+  degraded?: Degradation;
   /**
    * Logical problem size actually benchmarked. For `bandwidth` kernels:
    * the streamed buffer's rows/cols (after padding to a multiple of 4).

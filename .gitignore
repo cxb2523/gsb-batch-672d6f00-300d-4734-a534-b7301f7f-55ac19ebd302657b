@@ -19,3 +19,7 @@ microbenchmark-suggestions.md
 .claude/
 .codex/
 .cursor/
+
+# Local-only vitest port workaround (Hyper-V excluded TCP ranges on this machine)
+vitest.local.config.ts
+packages/core/vitest.local.config.ts
