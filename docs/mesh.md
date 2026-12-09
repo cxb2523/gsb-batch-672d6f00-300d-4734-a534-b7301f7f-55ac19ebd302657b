@@ -56,17 +56,36 @@ is in `web/src/mesh/`.
    50k triangles, 2048² below), 4 texels of padding.
 9. **Texture bake** (`bake.ts`, WebGPU, two passes over every photo at full
    resolution, up to 4096 px): each texel is a point on the mesh, coloured by
-   the photos that see it:
+   the photos that see it. The rules and their constants are in
+   `bakeMath.ts`, mirrored on the CPU so `bake.test.ts` can check them without
+   a GPU; `bake.ts` keeps the WGSL in step:
    - visibility: the mesh rendered from the photo's camera and that depth
      min-pooled over 6 px; nothing nearer may lie close by, so an arm in
      front never paints the body behind it;
    - weight cos⁶ of the viewing angle, times a feather that fades the photo
      out over the last 40 px of its subject mask: seams between photos become
      gradients;
-   - the second pass drops views more than 0.12 from the first pass's mean
-     where at least three views agree (specular glints, occluders);
+   - the second pass compares each view with the first pass's consensus
+     *without* it (leave-one-out), after matching overall brightness (luma),
+     so an exposure difference between photos is kept while a real colour
+     cast (a reflection, a hand in front) fades out smoothly from 0.2 to 0.4
+     deviation; at least three views are needed for a reference;
+   - a texel any photo saw always takes a photo colour: when the robust pass
+     rejected every view, the consensus colour stands in, and a chart texel
+     whose vertex colour is black (a TSDF region no colour reached) uses the
+     mesh's mean colour, so the atlas has no black holes;
    - texels only seen at grazing angles (cos < 0.4) keep the TSDF vertex
-     colour; chart borders are dilated 8 texels; JPEG at quality 0.9.
+     colour unless several photos agree on them (one grazing view is not
+     trusted, four are); chart borders are dilated 8 texels; JPEG at quality
+     0.9;
+   - resources: the per-photo depth/feather buffers are rebuilt (and the old
+     set destroyed) whenever the photo size changes, so a batch with mixed
+     resolutions never reads the previous size; the uploaded photo and mask
+     textures, the bind-group placeholders and the readback buffer are
+     destroyed as soon as the GPU work that needs them is submitted (the
+     placeholders used to be allocated per photo, so memory grew with the
+     batch); the camera's intrinsics are rescaled per axis to the bitmap
+     actually uploaded.
 10. The mesh is rotated so Brush's vertical axis is +Y, centred and stood on
     y = 0; GLB with normals and the texture (`glb.ts`), or with linear vertex
     colours without one (glTF multiplies the two). The 3D view opens it.
@@ -87,7 +106,10 @@ Measured on a 154-frame orbit of a person (see the study notes in the PR):
 | Fill before simplifying, patch at ½ the final edge | Fill at the voxel size | Same shape, 7× faster (1.4 vs 10 s) |
 | Photo texture | Vertex colours | Face, eyes and fabric pattern sharp; vertex colours blur at 50k triangles |
 | Feather + robust mean | Best view per texel | The best view flips every few texels: marbled seams |
+| Leave-one-out, brightness-matched outlier test | Drop views far from a plain mean | A lone bad view cannot drag the reference to itself (and get the good views rejected); an exposure difference is not a bad view |
 | Vertex colour where photos only graze | Harmonic fill of the texture | No blurry patches under the arms, no extra solve |
+| Consensus colour when every robust view is rejected | Vertex colour fallback | Seen texels stay photo-coloured: no patchwork of vertex-colour squares |
+| Mean mesh colour for a chart texel with a black vertex colour | Leave black | No black holes where the TSDF had no colour |
 
 Things that stay hard: what the orbit never saw is a guess (a smooth dome on
 the head, flat soles), structures thinner than ~2 voxels (stiletto heels) can

@@ -277,10 +277,11 @@ export async function exportMesh(
             createImageBitmap(await readFile(path), { resizeWidth: pw, resizeHeight: ph, resizeQuality: "high", colorSpaceConversion: "none" });
           const photo = await decode(`${l.images}/${v.name}`);
           const mask = masked ? await decode(`${l.masks}/${v.name.replace(/\.[^.]+$/, "")}.png`) : null;
-          baker.photo(v, photo, mask, scale);
+          baker.photo(v, photo, mask);
           photo.close();
           mask?.close();
-          // keep the GPU at most a few photos behind
+          // Keep the GPU at most a few photos behind: submitted work (and the
+          // frame buffers it references) must not pile up with the batch.
           if (i % 4 === 3) await device.queue.onSubmittedWorkDone();
         }
       }
