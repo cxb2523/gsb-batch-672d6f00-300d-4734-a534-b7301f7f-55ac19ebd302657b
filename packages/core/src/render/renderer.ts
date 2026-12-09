@@ -1591,6 +1591,25 @@ export const createRenderer = (opts: RendererOptions): Renderer => {
     loop.requestFrame()
   }
   let eraserPreviewKey = ''
+  /**
+   * Signature of the interaction fields the STATIC layer actually reads:
+   * `mode` (excluded sets, motion LOD, view-motion flag) and
+   * `midpointDraft?.edgeId` (the edge excluded from the static cache
+   * while its midpoint is dragged). Everything else the interaction
+   * state carries — pointer info, dragDelta, resizeDraft, marqueeRect,
+   * draft edges/ink — either paints on the interactive surface only or
+   * doesn't change what's committed to the scene cache.
+   *
+   * The store emits an 'interaction' event on EVERY `setInteractionState`
+   * call — including the pointer-info write on every pointermove — so
+   * invalidating on the raw event would re-rasterize the scene cache on
+   * every frame of a drag-pan (and even on idle hover), defeating the
+   * pan/zoom cache tiers. Invalidation must fire only when this
+   * signature CHANGES.
+   */
+  let prevStaticInteractionKey = ''
+  const staticInteractionKey = (state: InteractionState): string =>
+    `${state.mode}:${state.midpointDraft?.edgeId ?? ''}`
   const onInteractionChange = (state: InteractionState): void => {
     interactiveDirty = true
     // Mode transitions that affect what the static surface paints:
@@ -1606,12 +1625,16 @@ export const createRenderer = (opts: RendererOptions): Renderer => {
         : ''
     const eraserPreviewChanged = nextEraserPreviewKey !== eraserPreviewKey
     eraserPreviewKey = nextEraserPreviewKey
+    const nextStaticKey = staticInteractionKey(state)
+    const staticStateChanged = nextStaticKey !== prevStaticInteractionKey
+    prevStaticInteractionKey = nextStaticKey
     if (
-      state.mode === 'dragging' ||
-      state.mode === 'resizing' ||
-      state.mode === 'rotating' ||
-      state.mode === 'panning' ||
-      state.mode === 'idle'
+      staticStateChanged &&
+      (state.mode === 'dragging' ||
+        state.mode === 'resizing' ||
+        state.mode === 'rotating' ||
+        state.mode === 'panning' ||
+        state.mode === 'idle')
     ) {
       staticDirty = true
       // A mode transition changes the excluded set and/or motion-LOD,

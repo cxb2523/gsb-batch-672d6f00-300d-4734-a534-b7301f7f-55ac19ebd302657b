@@ -38,6 +38,13 @@ if (interactiveDirty) { paintInteractive(); interactiveDirty = false }
 The load-bearing line is the **no** on `camera`: **pan and zoom never re-rasterize the scene.** They
 only change how the existing bitmap is presented. This invariant is ADR `R-RENDER-001`.
 
+The interaction row is keyed on **transitions, not emissions**. The store emits an `'interaction'`
+event on *every* `setInteractionState` call — including the pointer-info write on every pointermove —
+so the renderer compares a signature of the interaction fields the static layer actually reads
+(`mode` + `midpointDraft?.edgeId`) and invalidates only when it changes. Keying off the raw event
+instead would stale the cache on every pointermove — a full re-rasterization per frame during a
+drag-pan (and even on idle hover), silently defeating every tier below.
+
 ## 3. The offscreen cache is bigger than the screen
 
 `renderFullCache` rasterizes the scene into an offscreen canvas sized **viewport +
