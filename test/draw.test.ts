@@ -285,6 +285,349 @@ describe("text cache", () => {
     expect(new Set(last).size).toBe(last.length);
     expect(quads.length).toBe(160000);
   });
+
+  // ---- Acceptance lifecycle harness (A1–A5) -----------------------------------------------
+  // A canvas whose 2D context tags every fillText with the string it was asked to draw, so a
+  // quad sampling a recycled atlas region can be checked for the exact current content.
+  class LifeCtx {
+    font = "16px sans-serif";
+    fillStyle = "#fff";
+    textBaseline = "alphabetic";
+    tag: string | null = null;
+    scale(): void {}
+    setTransform(): void {}
+    clearRect(): void {}
+    drawImage(): void {}
+    fillText(text: string): void {
+      this.tag = text;
+    }
+    measureText(t: string) {
+      const px = Number(/(\d+(?:\.\d+)?)px/.exec(this.font)?.[1] ?? 16);
+      const k = px / 16;
+      return {
+        width: t.length * 8 * k,
+        fontBoundingBoxAscent: 12 * k,
+        fontBoundingBoxDescent: 4 * k,
+        actualBoundingBoxAscent: 12 * k,
+        actualBoundingBoxDescent: 4 * k,
+      };
+    }
+  }
+  class LifeCanvas {
+    static created = 0;
+    readonly ctx = new LifeCtx();
+    constructor(
+      public width: number,
+      public height: number,
+    ) {
+      LifeCanvas.created++;
+    }
+    getContext(): LifeCtx {
+      return this.ctx;
+    }
+  }
+  interface LifeQuad {
+    src: LifeCanvas;
+    uv: number[];
+    label: string;
+  }
+  interface LifeHarness {
+    draw: Draw;
+    tc: () => { entries: Map<string, unknown>; pages: unknown[]; frame: number; quads: number };
+    quads: LifeQuad[];
+    updates: { dst: LifeCanvas; x: number; y: number; w: number; h: number; tag: string }[];
+    evicted: TextureSource[];
+    start: (labels: string[]) => void;
+    verify: (frame: number) => number;
+  }
+  function lifeHarness(atlas: boolean): LifeHarness {
+    const quads: LifeQuad[] = [];
+    const updates: LifeHarness["updates"] = [];
+    const evicted: TextureSource[] = [];
+    const mirror = new Map<LifeCanvas, Map<number, string>>();
+    let labels: string[] = [];
+    const stamp = (dst: LifeCanvas, x: number, y: number, w: number, h: number, tag: string) => {
+      let m = mirror.get(dst);
+      if (!m) {
+        m = new Map();
+        mirror.set(dst, m);
+      }
+      const pts: [number, number][] = [
+        [x + (w >> 1), y + (h >> 1)],
+        [x + 1, y + 1],
+        [x + w - 2, y + 1],
+        [x + 1, y + h - 2],
+        [x + w - 2, y + h - 2],
+      ];
+      for (const [px, py] of pts)
+        if (px >= 0 && py >= 0 && px < dst.width && py < dst.height) m.set(py * dst.width + px, tag);
+    };
+    const backend: Backend = {
+      kind: "2d",
+      raw: { kind: "2d", ctx: {} as CanvasRenderingContext2D },
+      begin: () => {},
+      quad: (_m, src, sx, sy, sw, sh) =>
+        quads.push({ src: src as LifeCanvas, uv: [sx, sy, sw, sh], label: labels[quads.length] ?? "" }),
+      path: () => {},
+      setBlend: () => {},
+      setClip: () => {},
+      setTarget: () => {},
+      setShader: () => {},
+      disposeTarget: () => {},
+      end: () => {},
+      resize: () => {},
+      invalidate: (src) => {
+        evicted.push(src);
+        mirror.delete(src as LifeCanvas);
+      },
+      dispose: () => {},
+    };
+    if (atlas)
+      backend.update = (dst, x, y, from, w, h) => {
+        const tag = (from as LifeCanvas).ctx.tag ?? "<none>";
+        updates.push({ dst: dst as LifeCanvas, x, y, w, h, tag });
+        stamp(dst as LifeCanvas, x, y, w, h, tag);
+      };
+    const draw = new Draw(backend, false);
+    return {
+      draw,
+      tc: () => (draw as unknown as { textCache: LifeHarness["tc"] }).textCache,
+      quads,
+      updates,
+      evicted,
+      start: (ls) => {
+        labels = ls;
+        quads.length = 0;
+      },
+      verify: (frame) => {
+        let corrupt = 0;
+        for (let i = 0; i < quads.length; i++) {
+          const q = quads[i] as LifeQuad;
+          const [sx, sy, sw, sh] = q.uv;
+          const m = mirror.get(q.src);
+          // Sample the rectangle centre: atlas pages are tagged through region updates, own canvases carry their fillText tag.
+          const actual = m ? m.get((sy + (sh >> 1)) * q.src.width + sx + (sw >> 1)) : q.src.ctx.tag;
+          if (actual !== q.label) {
+            corrupt++;
+            if (corrupt <= 2)
+              console.log(`life corruption f${frame} q${i}: expect ${JSON.stringify(q.label)} got ${JSON.stringify(actual)} uv=${JSON.stringify(q.uv)}`);
+          }
+        }
+        return corrupt;
+      },
+    };
+  }
+  /** Pairwise rectangle overlap among entries inside the current/last-frame protection window. */
+  function liveRectOverlaps(tc: LifeHarness["tc"] extends () => infer T ? T : never): number {
+    let overlaps = 0;
+    const byCanvas = new Map<LifeCanvas, Array<{ sx: number; sy: number; sw: number; sh: number; frame: number }>>();
+    for (const e of tc.entries.values() as Iterable<{ src: LifeCanvas; sx: number; sy: number; sw: number; sh: number; frame: number; page: unknown }>) {
+      if (e.frame < tc.frame - 1) continue;
+      const arr = byCanvas.get(e.src) ?? [];
+      arr.push(e);
+      byCanvas.set(e.src, arr);
+    }
+    for (const arr of byCanvas.values())
+      for (let i = 0; i < arr.length; i++)
+        for (let j = i + 1; j < arr.length; j++) {
+          const a = arr[i] as { sx: number; sy: number; sw: number; sh: number };
+          const b = arr[j] as { sx: number; sy: number; sw: number; sh: number };
+          if (a.sx < b.sx + b.sw && b.sx < a.sx + a.sw && a.sy < b.sy + b.sh && b.sy < a.sy + a.sh) overlaps++;
+        }
+    return overlaps;
+  }
+
+  it("A1 keeps every active label on the same source region and never overlaps the live window", () => {
+    vi.stubGlobal("OffscreenCanvas", LifeCanvas);
+    const h = lifeHarness(true);
+    const P = 240;
+    const C = 300;
+    const F = 6;
+    const first = new Map<string, { src: LifeCanvas; uv: string }>();
+    let corrupt = 0;
+    let overlaps = 0;
+    for (let f = 0; f < F; f++) {
+      h.draw.begin("#000", 1000, 600, 1);
+      const labels = [...Array.from({ length: P }, (_, i) => `anchor-${i}`), ...Array.from({ length: C }, (_, i) => `f${f}-churn-${i}`)];
+      h.start(labels);
+      for (const t of labels) h.draw.text(t, 0, 0);
+      h.draw.end();
+      corrupt += h.verify(f);
+      overlaps += liveRectOverlaps(h.tc());
+      if (f === 0)
+        for (const q of h.quads)
+          if (q.label.startsWith("anchor-")) first.set(q.label, { src: q.src, uv: q.uv.join(",") });
+      if (f === F - 1)
+        for (const q of h.quads) {
+          const prev = first.get(q.label);
+          if (q.label.startsWith("anchor-")) {
+            expect(prev).toBeTruthy();
+            expect(q.src).toBe(prev?.src);
+            expect(q.uv.join(",")).toBe(prev?.uv);
+          }
+        }
+    }
+    expect(corrupt).toBe(0);
+    expect(overlaps).toBe(0);
+  });
+
+  it("A2 regenerates one string per scale/font and reuses a region only for matching parameters", () => {
+    vi.stubGlobal("OffscreenCanvas", LifeCanvas);
+    const h = lifeHarness(true);
+    const T = "同一段文字 Abc";
+    const phases = [
+      { scale: 1, font: "16px sans-serif" },
+      { scale: 2, font: "16px sans-serif" },
+      { scale: 1, font: "32px sans-serif" },
+    ];
+    const quads: LifeQuad[] = [];
+    for (const p of phases) {
+      h.draw.begin("#000", 800, 400, p.scale);
+      h.start([T]);
+      h.draw.text(T, 10, 10, { font: p.font });
+      h.draw.end();
+      expect(h.verify(0)).toBe(0);
+      const q = h.quads[0] as LifeQuad;
+      quads.push(q);
+      // The quad reads exactly the entry's stored rectangle.
+      const e = [...h.tc().entries.values()].find(
+        (en) => (en as { src: unknown }).src === q.src && (en as { sx: number }).sx === q.uv[0] && (en as { sy: number }).sy === q.uv[1] && (en as { sw: number }).sw === q.uv[2] && (en as { sh: number }).sh === q.uv[3],
+      );
+      expect(e).toBeTruthy();
+    }
+    // The mock metrics scale linearly with the CSS px size and the render scale.
+    expect((quads[1] as LifeQuad).uv[2]).toBe((quads[0] as LifeQuad).uv[2] * 2);
+    expect((quads[1] as LifeQuad).uv[3]).toBe((quads[0] as LifeQuad).uv[3] * 2);
+    expect((quads[2] as LifeQuad).uv[2] as number).toBeGreaterThan((quads[0] as LifeQuad).uv[2] as number);
+    // Three parameter sets own three distinct storage regions.
+    expect(new Set(quads.map((q) => `${q.src === quads[0]?.src ? "p" : "d"}:${q.uv.join(",")}`)).size).toBe(3);
+    expect(liveRectOverlaps(h.tc())).toBe(0);
+    // Re-drawing the first parameter set reuses its exact source and rectangle.
+    h.draw.begin("#000", 800, 400, 1);
+    h.start([T]);
+    h.draw.text(T, 10, 10, { font: phases[0]?.font });
+    h.draw.end();
+    const again = h.quads[0] as LifeQuad;
+    expect(again.src).toBe((quads[0] as LifeQuad).src);
+    expect(again.uv).toEqual((quads[0] as LifeQuad).uv);
+  });
+
+  it("A2 cache keys cannot alias different font/text tuples that contain the separator", () => {
+    vi.stubGlobal("OffscreenCanvas", LifeCanvas);
+    const h = lifeHarness(true);
+    // Under the old `${scale}|${font}|${text}` encoding these two distinct tuples produced the
+    // same key "1|f|a|b|c", so the second string drew the first string's cached pixels.
+    h.draw.begin("#000", 100, 100, 1);
+    h.start(["a|b|c"]);
+    h.draw.text("a|b|c", 0, 0, { font: "f" });
+    h.draw.end();
+    expect(h.verify(0)).toBe(0);
+    h.draw.begin("#000", 100, 100, 1);
+    h.start(["b|c"]);
+    h.draw.text("b|c", 0, 0, { font: "f|a" });
+    h.draw.end();
+    expect(h.verify(1)).toBe(0);
+  });
+
+  it("A3 the atlas footprint converges instead of growing with thousands of churn frames", () => {
+    vi.stubGlobal("OffscreenCanvas", LifeCanvas);
+    const h = lifeHarness(true);
+    const F = 2400;
+    const PER = 500;
+    let corrupt = 0;
+    let maxPages = 0;
+    let maxEntries = 0;
+    const latePages: number[] = [];
+    for (let f = 0; f < F; f++) {
+      h.draw.begin("#000", 1920, 1080, 1);
+      const labels = Array.from({ length: PER }, (_, i) => `f${f}-item-${i}`);
+      h.start(labels);
+      for (const t of labels) h.draw.text(t, 0, 0);
+      h.draw.end();
+      corrupt += h.verify(f);
+      const c = h.tc();
+      maxPages = Math.max(maxPages, c.pages.length);
+      maxEntries = Math.max(maxEntries, c.entries.size);
+      if (f >= F - 300) latePages.push(c.pages.length);
+    }
+    const distinctPageCanvases = new Set(h.updates.map((u) => u.dst)).size;
+    expect(corrupt).toBe(0);
+    // 1.2 million distinct strings over 2400 frames reuse a small, stable page set.
+    expect(maxPages).toBeLessThanOrEqual(12);
+    expect(Math.max(...latePages)).toBeLessThanOrEqual(12);
+    expect(Math.min(...latePages)).toBeGreaterThan(0);
+    expect(distinctPageCanvases).toBeLessThanOrEqual(12);
+    // The entry map holds roughly the current plus the protected previous frame, not all generations.
+    expect(maxEntries).toBeLessThanOrEqual(PER * 4);
+  }, 180000);
+
+  it("A4 per-frame draw count and distinct atlas sources stay flat under churn", () => {
+    vi.stubGlobal("OffscreenCanvas", LifeCanvas);
+    const h = lifeHarness(true);
+    const F = 400;
+    const PER = 800;
+    const lateSources: number[] = [];
+    for (let f = 0; f < F; f++) {
+      h.draw.begin("#000", 100, 100, 1);
+      const labels = Array.from({ length: PER }, (_, i) => `k${f}-${i}`);
+      h.start(labels);
+      for (const t of labels) h.draw.text(t, 0, 0);
+      h.draw.end();
+      expect(h.draw.drawCalls).toBe(PER);
+      if (f >= F - 50) lateSources.push(new Set(h.quads.map((q) => q.src)).size);
+    }
+    expect(Math.max(...lateSources)).toBeLessThanOrEqual(12);
+    expect(Math.max(...lateSources) - Math.min(...lateSources)).toBeLessThanOrEqual(3);
+  }, 120000);
+
+  it("A5 repeated stress runs stay content-correct and bounded", () => {
+    vi.stubGlobal("OffscreenCanvas", LifeCanvas);
+    for (let run = 0; run < 3; run++) {
+      const h = lifeHarness(true);
+      let corrupt = 0;
+      let maxPages = 0;
+      for (let f = 0; f < 120; f++) {
+        h.draw.begin("#000", 100, 100, 1);
+        const labels = Array.from({ length: 400 }, (_, i) => `r${run}f${f}-${i}`);
+        h.start(labels);
+        for (const t of labels) h.draw.text(t, 0, 0);
+        h.draw.end();
+        corrupt += h.verify(f);
+        maxPages = Math.max(maxPages, h.tc().pages.length);
+      }
+      expect(corrupt).toBe(0);
+      expect(maxPages).toBeLessThanOrEqual(12);
+    }
+  }, 120000);
+
+  it("the own-canvas path (Canvas 2D fallback / oversized strings) reclaims stale strings and stays bounded", () => {
+    vi.stubGlobal("OffscreenCanvas", LifeCanvas);
+    LifeCanvas.created = 0;
+    const h = lifeHarness(false);
+    const F = 500;
+    const PER = 300;
+    let corrupt = 0;
+    let maxOwn = 0;
+    const ownSamples: number[] = [];
+    for (let f = 0; f < F; f++) {
+      h.draw.begin("#000", 100, 100, 1);
+      const labels = Array.from({ length: PER }, (_, i) => `own${f}-${i}`);
+      h.start(labels);
+      for (const t of labels) h.draw.text(t, 0, 0);
+      h.draw.end();
+      corrupt += h.verify(f);
+      const own = [...h.tc().entries.values()].filter((e) => !(e as { page: unknown }).page).length;
+      maxOwn = Math.max(maxOwn, own);
+      if (f % 50 === 0 || f === F - 1) ownSamples.push(own);
+    }
+    expect(corrupt).toBe(0);
+    expect(h.evicted.length).toBeGreaterThan(0);
+    // Peak during the ramp is O(PER); the long-run plateau (last samples) converges to the 2-frame protected window.
+    expect(maxOwn).toBeLessThanOrEqual(PER * 4 + 256);
+    expect(Math.max(...ownSamples.slice(-4))).toBeLessThanOrEqual(PER * 3 + 256);
+    // Constructed canvases minus invalidated (evicted) ones are the live own canvases plus the 1px measure canvas.
+    expect(LifeCanvas.created - h.evicted.length).toBeLessThanOrEqual(PER * 3 + 512);
+  }, 120000);
 });
 
 describe("shapes", () => {

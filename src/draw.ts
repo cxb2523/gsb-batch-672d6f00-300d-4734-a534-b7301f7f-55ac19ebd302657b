@@ -1002,7 +1002,10 @@ class TextCache {
   private scratch: HTMLCanvasElement | OffscreenCanvas | null = null;
 
   get(text: string, font: string, scale: number, backend: Backend): TextEntry {
-    const key = `${scale}|${font}|${text}`;
+    // A structured tuple key, not `${scale}|${font}|${text}`: a font or text containing "|"
+    // could otherwise encode the same key as a different (font, text) pair, making a brand-new
+    // string hit the other string's entry and draw its old pixels.
+    const key = JSON.stringify([scale, font, text]);
     const hit = this.entries.get(key);
     if (hit) {
       hit.used = ++this.clock;
