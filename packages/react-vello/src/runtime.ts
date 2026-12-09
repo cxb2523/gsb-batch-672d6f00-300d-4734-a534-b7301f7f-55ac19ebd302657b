@@ -141,6 +141,13 @@ export interface CanvasContainer {
   presentationSize: [number, number];
   dpr: number;
   /**
+   * True once the root owning this container has been unmounted. A disposed
+   * container refuses to schedule frames, render, or attach listeners, so an
+   * asynchronous renderer handshake that lands after unmount cannot resurrect
+   * a dead scene.
+   */
+  disposed: boolean;
+  /**
    * The frame buffer, reused across frames. Once a GPU renderer attaches, this
    * writes straight into WASM linear memory — see {@link setFrameBuffer}.
    */
@@ -166,6 +173,14 @@ export interface CanvasContainer {
   pointerCaptures: Map<number, SceneNode>;
   hoverStates: Map<number, HoverState>;
   dragSessions: Map<number, DragSession>;
+  /**
+   * Which containers currently have listeners/observers attached to a given
+   * canvas. A canvas element outlives the root that mounted on it, so a root
+   * that is unmounted and then replaced would otherwise leave the old handlers
+   * firing against the old scene — ghost hovers, duplicated events and a
+   * renderer nothing is watching. Remounting detaches the previous owner first.
+   */
+  detachListeners(): void;
   resizeObserver: ResizeObserver | null;
   resizeTarget: Element | null;
   appliedStyleKeys: Set<string>;
@@ -203,10 +218,30 @@ interface ContainerOptions {
   debug?: boolean;
 }
 
+/**
+ * Detach hooks for the root currently mounted on each canvas. A canvas element
+ * can outlive the root that first drew to it: the surface unmounts and a new
+ * root mounts over the same element. Without this the previous container's
+ * pointer listeners and ResizeObserver keep firing against a scene that no
+ * longer exists, so a fresh mount inherits ghost hovers and stacked events.
+ *
+ * A WeakMap so the bookkeeping never keeps a canvas alive, and the value is the
+ * teardown for whichever root owns it right now.
+ */
+const canvasOwners = new WeakMap<HTMLCanvasElement, CanvasContainer>();
+
 export function createCanvasContainer(
   canvas: HTMLCanvasElement,
   options: ContainerOptions = {}
 ): CanvasContainer {
+  // A canvas that already carries a previous root's listeners hands them back
+  // before the new container takes over. This makes remounting idempotent even
+  // when the caller forgot to call `unmount()`.
+  const previousOwner = canvasOwners.get(canvas);
+  if (previousOwner) {
+    disposeCanvasContainer(previousOwner);
+  }
+
   const shouldAttachContext = options.softwareRenderer ?? true;
   let context: CanvasRenderingContext2D | null = null;
   let softwareRendererActive = false;
@@ -226,6 +261,7 @@ export function createCanvasContainer(
     frameHandle: null,
     presentationSize: [canvas.width, canvas.height],
     dpr: window.devicePixelRatio ?? 1,
+    disposed: false,
     writer: new BinaryWriter(),
     setFrameBuffer: (grow) => {
       container.writer.setGrow(grow ?? growDetached());
@@ -238,6 +274,7 @@ export function createCanvasContainer(
     pointerCaptures: new Map(),
     hoverStates: new Map(),
     dragSessions: new Map(),
+    detachListeners: () => undefined,
     resizeObserver: null,
     resizeTarget: null,
     appliedStyleKeys: new Set(),
@@ -245,7 +282,7 @@ export function createCanvasContainer(
     appliedCssSize: [0, 0],
     stats: options.debug ? new FrameStatsCollector() : null,
     enableSoftwareRenderer: () => {
-      if (container.softwareRendererActive) {
+      if (container.disposed || container.softwareRendererActive) {
         return;
       }
       if (!container.context) {
@@ -266,12 +303,73 @@ export function createCanvasContainer(
     canvas.style.touchAction = "none";
   }
 
-  attachPointerListeners(container);
+  container.detachListeners = attachPointerListeners(container);
+  canvasOwners.set(canvas, container);
   return container;
 }
 
-export function scheduleRender(container: CanvasContainer): void {
+/**
+ * Releases everything a container holds on the outside world: the animation
+ * frame it scheduled, its pointer listeners, its ResizeObserver, and every
+ * hover/capture/drag record. Called on `unmount()` and whenever another root
+ * claims the same canvas, so no stale state survives a remount.
+ */
+export function disposeCanvasContainer(container: CanvasContainer): void {
+  if (container.disposed) {
+    return;
+  }
+  container.disposed = true;
+
   if (container.frameHandle !== null) {
+    cancelAnimationFrame(container.frameHandle);
+    container.frameHandle = null;
+  }
+
+  container.detachListeners();
+  container.detachListeners = () => undefined;
+  container.resizeObserver?.disconnect();
+  container.resizeObserver = null;
+  container.resizeTarget = null;
+
+  // Leaving the node itself here would strand a whole scene behind a root that
+  // was never rendered again. The reconciler clears `root` too, but doing it
+  // in both places costs nothing and covers the "disposed before render" case.
+  container.root = null;
+  container.hitRegions = [];
+  container.hitRegionMap.clear();
+
+  const canvas = container.canvas;
+  if (typeof canvas.releasePointerCapture === "function") {
+    for (const pointerId of container.pointerCaptures.keys()) {
+      try {
+        canvas.releasePointerCapture(pointerId);
+      } catch {
+        // ignore release errors
+      }
+    }
+  }
+  container.pointerCaptures.clear();
+  container.hoverStates.clear();
+
+  // Clear the drag flags off the nodes themselves, not just the sessions. A
+  // node that was mid-drag when the root went away would otherwise keep
+  // `draggingPointerId` set forever — a remounted node with the same handle
+  // would then believe a drag nobody started is already in flight.
+  for (const session of container.dragSessions.values()) {
+    if (session.node.draggingPointerId === session.pointerId) {
+      session.node.draggingPointerId = null;
+      session.node.dragOffset = [0, 0];
+    }
+  }
+  container.dragSessions.clear();
+
+  if (canvasOwners.get(canvas) === container) {
+    canvasOwners.delete(canvas);
+  }
+}
+
+export function scheduleRender(container: CanvasContainer): void {
+  if (container.disposed || container.frameHandle !== null) {
     return;
   }
 
@@ -279,6 +377,59 @@ export function scheduleRender(container: CanvasContainer): void {
     container.frameHandle = null;
     renderContainer(container);
   });
+}
+
+/**
+ * Reconciles hover and drag bookkeeping against the live scene after a commit.
+ *
+ * A commit can flip `visible` or `listening` without touching geometry, so the
+ * regions may still describe nodes that are now hidden. The regions are rebuilt
+ * lazily, but the interaction state — which node a pointer is hovering, which
+ * drag is in flight — has to be re-examined now: a hidden node's hover must not
+ * linger into a remount, and a drag whose node disappeared must be ended so the
+ * node does not stay pinned as "dragging" for the rest of its life.
+ *
+ * No leave/end events are dispatched here. A node that is no longer on screen
+ * is not the thing the pointer is talking to, and firing into it is exactly the
+ * ghost interaction this guards against; the state is simply dropped.
+ */
+export function reconcileInteractionState(container: CanvasContainer): void {
+  if (container.disposed) {
+    return;
+  }
+
+  for (const session of container.dragSessions.values()) {
+    if (!isNodeHittable(session.node)) {
+      const node = session.node;
+      container.dragSessions.delete(session.pointerId);
+      if (node.draggingPointerId === session.pointerId) {
+        node.draggingPointerId = null;
+        // The node left the scene mid-drag; leaving its offset behind would
+        // draw it displaced if it comes back, and leaving the pointer capture
+        // behind would keep feeding it events it is no longer eligible for.
+        node.dragOffset = [0, 0];
+      }
+      if (container.pointerCaptures.get(session.pointerId) === node) {
+        container.pointerCaptures.delete(session.pointerId);
+        if (typeof container.canvas.releasePointerCapture === "function") {
+          try {
+            container.canvas.releasePointerCapture(session.pointerId);
+          } catch {
+            // ignore release errors
+          }
+        }
+      }
+    }
+  }
+
+  for (const [pointerId, state] of container.hoverStates) {
+    const nextPath = compactHoverPath(state.path);
+    if (nextPath.length === 0) {
+      container.hoverStates.delete(pointerId);
+    } else if (nextPath.length !== state.path.length) {
+      container.hoverStates.set(pointerId, { ...state, path: nextPath });
+    }
+  }
 }
 
 export function setRootNode(
@@ -292,6 +443,10 @@ export function setRootNode(
   if (node) {
     node.parent = null;
   }
+  // The scene graph a pointer would hit-test just changed wholesale. Regions
+  // from the previous root describe shapes that are no longer on screen, so
+  // invalidate rather than waiting for a frame to mark them dirty.
+  container.hitRegionsDirty = true;
   scheduleRender(container);
 }
 
@@ -808,6 +963,11 @@ function sceneHasPointerHandlers(node: SceneNode): boolean {
   if (!isNodeListening(node.props as NodeProps)) {
     return false;
   }
+  // A subtree under an invisible node never draws, so it cannot receive a
+  // pointer either; descending into it would only manufacture dead regions.
+  if ((node.props as { visible?: boolean }).visible === false) {
+    return false;
+  }
   if (nodeHasPointerHandler(node.props as HostProps)) {
     return true;
   }
@@ -837,6 +997,36 @@ function nodeHasPointerHandler(props: HostProps): boolean {
 
 function isNodeListening(props: NodeProps): boolean {
   return props.listening !== false;
+}
+
+/**
+ * Whether a node can receive pointer events right now.
+ *
+ * A region is built once, but `visible` or `listening` can be flipped on a
+ * later commit without any geometry changing; `collectHitRegionsForNode`
+ * already skips such nodes when the regions are rebuilt, but the pointer can
+ * arrive against regions built before the flip. The authoritative check has to
+ * happen at dispatch time, off the node's live props — otherwise a node toggled
+ * invisible still swallows clicks until something else dirties the regions.
+ *
+ * Ancestors matter too: a node inside a `visible={false}` group is not drawn,
+ * so it is not hittable even though its own props say visible.
+ */
+function isNodeHittable(node: SceneNode | null): boolean {
+  let current: SceneNode | null = node;
+  while (current) {
+    if (current.type === "Canvas") {
+      return true;
+    }
+    if (!isNodeListening(current.props as NodeProps)) {
+      return false;
+    }
+    if ((current.props as { visible?: boolean }).visible === false) {
+      return false;
+    }
+    current = current.parent;
+  }
+  return false;
 }
 
 type PointerEventType =
@@ -869,7 +1059,7 @@ const dragEventToHandler: Record<DragEventType, keyof NodeProps> = {
   dragend: "onDragEnd",
 };
 
-function attachPointerListeners(container: CanvasContainer): void {
+function attachPointerListeners(container: CanvasContainer): () => void {
   const canvas = container.canvas;
   const handleDown = (event: PointerEvent) =>
     handlePointerEvent(container, event, "pointerdown");
@@ -887,13 +1077,24 @@ function attachPointerListeners(container: CanvasContainer): void {
   const wheelHandler = (event: WheelEvent) =>
     handleWheelEvent(container, event);
 
-  canvas.addEventListener("pointerdown", handleDown, { passive: false });
-  canvas.addEventListener("pointermove", handleMove, { passive: false });
-  canvas.addEventListener("pointerup", handleUp, { passive: false });
-  canvas.addEventListener("pointercancel", handleCancel, { passive: false });
-  canvas.addEventListener("pointerleave", leaveHandler, { passive: false });
-  canvas.addEventListener("click", clickHandler, { passive: false });
-  canvas.addEventListener("wheel", wheelHandler, { passive: false });
+  const options: AddEventListenerOptions = { passive: false };
+  canvas.addEventListener("pointerdown", handleDown, options);
+  canvas.addEventListener("pointermove", handleMove, options);
+  canvas.addEventListener("pointerup", handleUp, options);
+  canvas.addEventListener("pointercancel", handleCancel, options);
+  canvas.addEventListener("pointerleave", leaveHandler, options);
+  canvas.addEventListener("click", clickHandler, options);
+  canvas.addEventListener("wheel", wheelHandler, options);
+
+  return () => {
+    canvas.removeEventListener("pointerdown", handleDown, options);
+    canvas.removeEventListener("pointermove", handleMove, options);
+    canvas.removeEventListener("pointerup", handleUp, options);
+    canvas.removeEventListener("pointercancel", handleCancel, options);
+    canvas.removeEventListener("pointerleave", leaveHandler, options);
+    canvas.removeEventListener("click", clickHandler, options);
+    canvas.removeEventListener("wheel", wheelHandler, options);
+  };
 }
 
 // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: pointer routing is intentionally inline
@@ -910,37 +1111,34 @@ function handlePointerEvent(
   ensureHitRegions(container);
 
   const pointerId = "pointerId" in nativeEvent ? nativeEvent.pointerId : 0;
-  const position = getPointerPosition(container.canvas, nativeEvent);
-  const activeDrag = container.dragSessions.get(pointerId);
+  const position = getPointerPosition(container, nativeEvent);
+  const isRelease = domType === "pointerup" || domType === "pointercancel";
 
+  const activeDrag = container.dragSessions.get(pointerId);
   if (activeDrag && domType === "pointermove") {
     updateDragSession(container, activeDrag, nativeEvent, position);
   }
 
   const capturedNode = container.pointerCaptures.get(pointerId) ?? null;
-  if (capturedNode && !container.hitRegionMap.has(capturedNode)) {
+  let liveCapture =
+    capturedNode && isNodeHittable(capturedNode) ? capturedNode : null;
+  if (capturedNode && !liveCapture) {
+    // The captured node was hidden or had `listening` turned off mid-gesture.
+    // Drop the capture so subsequent moves fall through to whatever the
+    // pointer is actually over, instead of continuing to feed a node that is no
+    // longer on screen.
     container.pointerCaptures.delete(pointerId);
   }
 
-  if (!capturedNode && container.hitRegions.length === 0) {
-    if (domType === "pointermove") {
-      updateHoverPath(
-        container,
-        pointerId,
-        null,
-        nativeEvent,
-        position,
-        position
-      );
-    }
-    return;
-  }
-
+  // Resolve the node under the pointer. A live capture wins even when the
+  // pointer has left the node's bounds — that is what pointer capture means —
+  // but a captured node that stopped being hittable is treated as absent so the
+  // hit test can find whatever is beneath it.
   let targetRegion: HitRegion | null = null;
   let localPoint: Vec2 | null = null;
 
-  if (capturedNode) {
-    const region = container.hitRegionMap.get(capturedNode);
+  if (liveCapture) {
+    const region = container.hitRegionMap.get(liveCapture);
     if (region) {
       targetRegion = region;
       localPoint = getLocalPointForRegion(region, position, true);
@@ -948,98 +1146,125 @@ function handlePointerEvent(
   }
 
   if (!targetRegion) {
-    const hit = findHitRegionAtPoint(container.hitRegions, position);
-    if (!hit) {
-      if (domType === "pointermove") {
-        updateHoverPath(
-          container,
-          pointerId,
-          null,
-          nativeEvent,
-          position,
-          position
-        );
-      }
-      if (domType === "pointerup" || domType === "pointercancel") {
-        container.pointerCaptures.delete(pointerId);
-      }
-      if (domType === "pointercancel") {
-        clearHoverPath(container, pointerId, nativeEvent);
-      }
-      return;
+    const hit = findHittableRegionAtPoint(container, position);
+    if (hit) {
+      targetRegion = hit.region;
+      localPoint = hit.localPoint;
     }
-    targetRegion = hit.region;
-    localPoint = hit.localPoint;
   }
+  if (targetRegion) {
+    const targetNode = targetRegion.node;
+    let localPosition = (localPoint ?? position) as Vec2;
+    if (targetNode.draggingPointerId !== null) {
+      localPosition =
+        getNodeLocalPosition(targetNode, position) ?? localPosition;
+    }
+    if (domType === "pointermove" || domType === "pointerdown") {
+      updateHoverPath(
+        container,
+        pointerId,
+        targetNode,
+        nativeEvent,
+        position,
+        localPosition
+      );
+    }
+    const state = createPointerEventState({
+      container,
+      nativeEvent,
+      pointerId,
+      domType,
+      position,
+      localPosition,
+      target: targetNode,
+    });
+    bubblePointerEvent(targetNode, handlerKey, state);
 
-  if (!targetRegion) {
-    return;
-  }
-
-  const targetNode = targetRegion.node;
-  let localPosition = (localPoint ?? position) as Vec2;
-  if (targetNode.draggingPointerId !== null) {
-    localPosition = getNodeLocalPosition(targetNode, position) ?? localPosition;
-  }
-  if (domType === "pointermove" || domType === "pointerdown") {
+    if (domType === "pointerdown") {
+      beginDragSession(
+        container,
+        targetNode,
+        nativeEvent,
+        position,
+        localPosition,
+        pointerId
+      );
+    }
+  } else if (domType === "pointermove") {
     updateHoverPath(
       container,
       pointerId,
-      targetNode,
+      null,
       nativeEvent,
       position,
-      localPosition
-    );
-  }
-  const state = createPointerEventState({
-    container,
-    nativeEvent,
-    pointerId,
-    domType,
-    position,
-    localPosition,
-    target: targetNode,
-  });
-
-  bubblePointerEvent(targetNode, handlerKey, state);
-
-  if (domType === "pointerdown") {
-    beginDragSession(
-      container,
-      targetNode,
-      nativeEvent,
-      position,
-      localPosition,
-      pointerId
+      position
     );
   }
 
-  if (domType === "pointerup" || domType === "pointercancel") {
-    const captured = container.pointerCaptures.get(pointerId);
-    container.pointerCaptures.delete(pointerId);
-    if (
-      captured &&
-      typeof container.canvas.releasePointerCapture === "function"
-    ) {
-      try {
-        container.canvas.releasePointerCapture(pointerId);
-      } catch {
-        // ignore release errors
-      }
+  // A release or cancel ends the gesture for this pointer no matter what the
+  // hit test found: a pointer-up that lands outside every shape still belongs
+  // to the drag it started, and leaving the session behind would wedge the node
+  // in a "dragging" state and strand a capture. This runs after the bubbling
+  // pass so the node's own pointerup handler sees the event before dragend.
+  if (isRelease) {
+    const drag = container.dragSessions.get(pointerId);
+    if (drag) {
+      endDragSession(
+        container,
+        drag,
+        nativeEvent,
+        position,
+        domType === "pointercancel"
+      );
     }
+    releasePointerCaptureFor(container, pointerId);
   }
 
-  if (activeDrag && (domType === "pointerup" || domType === "pointercancel")) {
-    endDragSession(
-      container,
-      activeDrag,
-      nativeEvent,
-      position,
-      domType === "pointercancel"
-    );
-  }
   if (domType === "pointercancel") {
     clearHoverPath(container, pointerId, nativeEvent);
+  }
+
+  // Reconcile drag sessions this event orphaned. `updateDragSession` ends a
+  // drag whose node became undraggable, but a node hidden between events can
+  // leave a session in the map with nothing left to end it. Pruning here keeps
+  // the map from accumulating an entry per abandoned gesture.
+  pruneOrphanedDragSessions(container, nativeEvent, position);
+}
+
+/**
+ * Releases the pointer capture owed to a given pointer, and the browser-level
+ * capture along with it. Safe to call when nothing was captured.
+ */
+function releasePointerCaptureFor(
+  container: CanvasContainer,
+  pointerId: number
+): void {
+  const captured = container.pointerCaptures.get(pointerId);
+  if (!captured) {
+    return;
+  }
+  container.pointerCaptures.delete(pointerId);
+  if (typeof container.canvas.releasePointerCapture === "function") {
+    try {
+      container.canvas.releasePointerCapture(pointerId);
+    } catch {
+      // ignore release errors
+    }
+  }
+}
+
+function pruneOrphanedDragSessions(
+  container: CanvasContainer,
+  nativeEvent: PointerLikeEvent,
+  position: Vec2
+): void {
+  if (container.dragSessions.size === 0) {
+    return;
+  }
+  for (const session of container.dragSessions.values()) {
+    if (!isNodeHittable(session.node)) {
+      endDragSession(container, session, nativeEvent, position, true);
+    }
   }
 }
 
@@ -1051,8 +1276,8 @@ function handleWheelEvent(
     return;
   }
   ensureHitRegions(container);
-  const position = getPointerPosition(container.canvas, nativeEvent);
-  const hit = findHitRegionAtPoint(container.hitRegions, position);
+  const position = getPointerPosition(container, nativeEvent);
+  const hit = findHittableRegionAtPoint(container, position);
   if (!hit) {
     return;
   }
@@ -1081,7 +1306,7 @@ function beginDragSession(
   pointerId: number
 ): void {
   const targetProps = targetNode.props as NodeProps;
-  if (!(targetProps.draggable && isNodeListening(targetProps))) {
+  if (!(targetProps.draggable && isNodeHittable(targetNode))) {
     return;
   }
   if (targetNode.draggingPointerId !== null) {
@@ -1137,7 +1362,7 @@ function updateDragSession(
 ): void {
   const node = session.node;
   const nodeProps = node.props as NodeProps;
-  if (!(nodeProps.draggable && isNodeListening(nodeProps))) {
+  if (!(nodeProps.draggable && isNodeHittable(node))) {
     endDragSession(container, session, nativeEvent, position, true);
     return;
   }
@@ -1178,7 +1403,8 @@ function endDragSession(
   session: DragSession,
   nativeEvent: PointerLikeEvent,
   position: Vec2,
-  cancelled: boolean
+  cancelled: boolean,
+  releaseCapture = true
 ): void {
   const node = session.node;
   container.dragSessions.delete(session.pointerId);
@@ -1201,6 +1427,19 @@ function endDragSession(
 
   if (cancelled || resolveStrictMode(node.props as NodeProps)) {
     node.dragOffset = [0, 0];
+  }
+  // A drag started with a capture, so ending it owes the browser a release.
+  // The capture map may already have lost the entry (the captured node stopped
+  // being hittable and was pruned), so release by id rather than by owner.
+  if (releaseCapture) {
+    container.pointerCaptures.delete(session.pointerId);
+    if (typeof container.canvas.releasePointerCapture === "function") {
+      try {
+        container.canvas.releasePointerCapture(session.pointerId);
+      } catch {
+        // ignore release errors
+      }
+    }
   }
   scheduleRender(container);
 }
@@ -1314,6 +1553,12 @@ function bubbleDragEvent(
   handlerKey: keyof NodeProps,
   state: DragEventState
 ): void {
+  // A drag belongs to the node it started on. If that node was hidden or had
+  // `listening` turned off mid-gesture, its handlers stop receiving events even
+  // though the session is still in the map waiting to be ended.
+  if (!isNodeHittable(target)) {
+    return;
+  }
   let current: SceneNode | null = target;
   while (current) {
     const handler = (
@@ -1461,7 +1706,7 @@ function updateHoverPath(
 ): void {
   const previous = container.hoverStates.get(pointerId);
   const prevPath = previous?.path ?? [];
-  const nextPath = buildNodePath(target);
+  const nextPath = compactHoverPath(buildNodePath(target));
   const leavePosition = previous?.position ?? position;
   const leaveLocal = previous?.localPosition ?? localPosition;
 
@@ -1493,7 +1738,7 @@ function updateHoverPath(
 
   for (let i = shared; i < nextPath.length; i += 1) {
     const enterNode = nextPath[i];
-    if (!enterNode) {
+    if (!enterNode || !isNodeHittable(enterNode)) {
       continue;
     }
     dispatchDirectPointerEvent(
@@ -1530,7 +1775,7 @@ function clearHoverPath(
   }
   container.hoverStates.delete(pointerId);
   const path = previous.path;
-  const position = getPointerPosition(container.canvas, nativeEvent);
+  const position = getPointerPosition(container, nativeEvent);
   for (let i = path.length - 1; i >= 0; i -= 1) {
     const leaveNode = path[i];
     if (!leaveNode) {
@@ -1562,6 +1807,13 @@ function dispatchDirectPointerEvent(
   if (!node) {
     return;
   }
+  // A node that is no longer hittable does not get dispatched to. Leave is
+  // fired for the *previous* hover owners while they were still on screen; once
+  // hidden, the handler is not the one the user's pointer is talking to, and
+  // firing into a hidden node is what surfaces as a ghost hover.
+  if (!isNodeHittable(node)) {
+    return;
+  }
   const handler = (node.props as Partial<Record<keyof NodeProps, unknown>>)[
     handlerKey
   ];
@@ -1589,6 +1841,12 @@ function buildNodePath(node: SceneNode | null): SceneNode[] {
   const path: SceneNode[] = [];
   let current: SceneNode | null = node;
   while (current) {
+    // The Canvas root has no pointer handlers of its own; stopping at it
+    // (rather than including it) keeps the hover path from tracking a node
+    // whose style nothing subscribes to.
+    if (current.type === "Canvas") {
+      break;
+    }
     path.push(current);
     current = current.parent;
   }
@@ -1596,13 +1854,49 @@ function buildNodePath(node: SceneNode | null): SceneNode[] {
   return path;
 }
 
-function findHitRegionAtPoint(
-  regions: HitRegion[],
+/**
+ * Node identity of the hover path with non-hittable nodes dropped.
+ *
+ * The path stored for a pointer is the chain that *received* enter events; if
+ * a node on it is later hidden, the leave event for it cannot be delivered
+ * (the node is gone from the screen), but the state entry must not keep it
+ * around either — a phantom entry makes the next real enter look like a re-enter
+ * and leaves a node's hover bookkeeping set forever. This returns the subset
+ * actually worth remembering.
+ */
+function compactHoverPath(path: SceneNode[]): SceneNode[] {
+  let kept: SceneNode[] | null = null;
+  for (let i = 0; i < path.length; i += 1) {
+    const node = path[i];
+    if (!node) {
+      continue;
+    }
+    const hittable = isNodeHittable(node);
+    if (!hittable && kept === null) {
+      kept = path.slice(0, i);
+    }
+    if (hittable && kept !== null) {
+      kept.push(node);
+    }
+  }
+  return kept ?? path;
+}
+
+/**
+ * Hit-tests from the top of the stack down, skipping any region whose node is
+ * not currently hittable. Regions are only rebuilt when the scene or its
+ * geometry changes, so a node that was made invisible or had `listening`
+ * turned off since is still sitting in the array — testing it here is what
+ * stops a hidden node from swallowing the click meant for what is beneath it.
+ */
+function findHittableRegionAtPoint(
+  container: CanvasContainer,
   point: Vec2
 ): { region: HitRegion; localPoint: Vec2 } | null {
+  const regions = container.hitRegions;
   for (let i = regions.length - 1; i >= 0; i -= 1) {
     const region = regions[i];
-    if (!region) {
+    if (!region || !isNodeHittable(region.node)) {
       continue;
     }
     const local = getLocalPointForRegion(region, point);
@@ -1707,11 +2001,53 @@ function pointInsideCircle(
 }
 
 function getPointerPosition(
-  canvas: HTMLCanvasElement,
+  container: CanvasContainer,
   event: PointerLikeEvent
 ): Vec2 {
+  const canvas = container.canvas;
   const rect = canvas.getBoundingClientRect();
-  return [event.clientX - rect.left, event.clientY - rect.top] as Vec2;
+  const [width, height] = resolveLivePresentationSize(container);
+  // Hit regions and node transforms live in presentation-space CSS pixels —
+  // the `width`/`height` the scene was laid out against, which is what the
+  // renderer draws into the canvas bitmap. A pointer event, though, arrives
+  // relative to the element's *displayed* box. A CSS transform on an ancestor
+  // (a zoomed or responsive container) scales that box, so `rect.width` no
+  // longer matches the presentation width; subtracting `rect.left` and
+  // stopping there maps the pointer to the wrong place and every hit test
+  // lands where the shape used to be. Normalise the delta by the ratio between
+  // the presentation size and the on-screen box so screen position and
+  // hit-test position always agree.
+  const displayWidth = rect.width || width || 1;
+  const displayHeight = rect.height || height || 1;
+  return [
+    ((event.clientX - rect.left) / displayWidth) * width,
+    ((event.clientY - rect.top) / displayHeight) * height,
+  ] as Vec2;
+}
+
+/**
+ * The presentation size the scene is laid out at right now.
+ *
+ * `container.presentationSize` is only refreshed when a frame draws. Hit
+ * regions, though, are rebuilt from committed props the moment a pointer
+ * arrives — and a commit that changes the `Canvas` `width`/`height` (an
+ * `autoSize` resize, say) has already moved every dependent shape into the new
+ * coordinate space. Mapping the pointer with the old drawn size would then test
+ * it against regions in the new space, and miss. Resolving the size from the
+ * live props keeps pointer mapping and the regions in the same space, which is
+ * the space the next frame paints; the cached size is the fallback when there
+ * is no scene to ask.
+ */
+function resolveLivePresentationSize(container: CanvasContainer): Vec2 {
+  const root = container.root;
+  if (root && root.type === "Canvas") {
+    const { width, height } = resolveCanvasSize(
+      container,
+      (root as SceneNode<"Canvas">).props
+    );
+    return [width, height];
+  }
+  return container.presentationSize;
 }
 
 function renderNode(

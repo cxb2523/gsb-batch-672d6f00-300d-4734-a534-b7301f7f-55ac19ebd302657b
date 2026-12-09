@@ -10,9 +10,11 @@ import {
   type CanvasContainer,
   createCanvasContainer,
   createSceneNode,
+  disposeCanvasContainer,
   type HostProps,
   type HostType,
   type SceneNode,
+  reconcileInteractionState,
   sanitizeProps,
   scheduleRender,
   setRootNode,
@@ -41,8 +43,9 @@ interface WasmDriverOptions {
  */
 class WasmDriver {
   private renderer: WasmRenderer | null = null;
-  private readonly onReady?: (renderer: WasmRenderer) => void;
-  private readonly onError?: (error: unknown) => void;
+  private disposed = false;
+  private onReady?: (renderer: WasmRenderer) => void;
+  private onError?: (error: unknown) => void;
 
   constructor(canvas: HTMLCanvasElement, options: WasmDriverOptions = {}) {
     this.onReady = options.onReady;
@@ -50,6 +53,12 @@ class WasmDriver {
 
     createWasmRenderer(canvas)
       .then((renderer) => {
+        // The root may have unmounted while the adapter/module handshake was in
+        // flight. Wire the renderer down rather than letting it reach back into
+        // a container that is already gone, and skip the ready callback.
+        if (this.disposed) {
+          return;
+        }
         if (!renderer) {
           this.handleFailure(new Error("WebGPU renderer unavailable."));
           return;
@@ -58,9 +67,19 @@ class WasmDriver {
         this.onReady?.(renderer);
       })
       .catch((error) => {
+        if (this.disposed) {
+          return;
+        }
         console.error("[rvello] wasm renderer unavailable", error);
         this.handleFailure(error);
       });
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.renderer = null;
+    this.onReady = undefined;
+    this.onError = undefined;
   }
 
   private handleFailure(error: unknown) {
@@ -310,6 +329,15 @@ const hostConfig = {
     return null;
   },
   resetAfterCommit(container: CanvasContainer) {
+    // A commit is the one place props change — `visible`, `listening`,
+    // `origin`, `size`, transforms, handler identity. Any of those can move,
+    // hide or mute a shape without changing the scene graph's shape, and the
+    // pointer can arrive before the next animation frame draws the result. Mark
+    // the regions dirty here rather than waiting for the frame, so a hit test
+    // that happens immediately after a commit describes what was just set —
+    // and reconcile any hover/drag state that now points at a hidden node.
+    container.hitRegionsDirty = true;
+    reconcileInteractionState(container);
     scheduleRender(container);
   },
   clearContainer(container: CanvasContainer) {
@@ -319,6 +347,16 @@ const hostConfig = {
     container.root = null;
     container.hitRegions = [];
     container.hitRegionMap.clear();
+    // A drag that was in flight when the tree cleared leaves `draggingPointerId`
+    // pinning the pointer to a node that no longer exists; clear it off the
+    // node as well as the session, or a remounted node with the same handle
+    // resumes a drag nobody started.
+    for (const session of container.dragSessions.values()) {
+      if (session.node.draggingPointerId === session.pointerId) {
+        session.node.draggingPointerId = null;
+        session.node.dragOffset = [0, 0];
+      }
+    }
     container.pointerCaptures.clear();
     container.hoverStates.clear();
     container.dragSessions.clear();
@@ -483,6 +521,9 @@ export function createVelloRoot(
   options: RendererOptions = {}
 ): VelloRoot {
   let wasmDriver: WasmDriver | null = null;
+  // A root is "mounted" from construction; `unmount()` flips this off so any
+  // callbacks or frames still in flight for this root become no-ops.
+  let mounted = true;
   let backend: CanvasContext["backend"] = supportsWebGPU ? "webgpu" : "canvas";
   const container = createCanvasContainer(canvas, {
     onFrame(ops) {
@@ -533,6 +574,12 @@ export function createVelloRoot(
   if (supportsWebGPU) {
     wasmDriver = new WasmDriver(canvas, {
       onReady: (renderer) => {
+        // The adapter handshake can resolve after `unmount()`; `WasmDriver`
+        // already suppresses its handful of callbacks in that case, but the
+        // container must not be repointed at renderer memory either.
+        if (!mounted) {
+          return;
+        }
         // From here the encoder writes the frame directly into the renderer's
         // buffer inside WASM memory. Redraw once so the first frame lands
         // somewhere the renderer can actually read.
@@ -541,6 +588,9 @@ export function createVelloRoot(
         options.onReady?.(context);
       },
       onError: (error) => {
+        if (!mounted) {
+          return;
+        }
         wasmDriver = null;
         container.setFrameBuffer(null);
         container.enableSoftwareRenderer();
@@ -558,16 +608,33 @@ export function createVelloRoot(
     });
   } else {
     queueMicrotask(() => {
+      if (!mounted) {
+        return;
+      }
       options.onReady?.(context);
     });
   }
 
   return {
     render(children) {
+      if (!mounted) {
+        return;
+      }
       reconciler.updateContainer(children, reconRoot, null, () => undefined);
     },
     unmount() {
+      if (!mounted) {
+        return;
+      }
+      mounted = false;
       reconciler.updateContainer(null, reconRoot, null, () => undefined);
+      // Clearing the tree only drops the scene graph; the listeners, the
+      // ResizeObserver, the pending animation frame and the WASM driver all
+      // belong to the canvas element and would outlive the root that created
+      // them. Tear them down so a canvas that is remounted starts clean.
+      wasmDriver?.dispose();
+      wasmDriver = null;
+      disposeCanvasContainer(container);
     },
     getContext() {
       return context;

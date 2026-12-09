@@ -30,7 +30,7 @@
     "prepack": "npm run build",
     "check-types": "tsc --project tsconfig.json --noEmit",
     "lint": "tsc --project tsconfig.json --noEmit",
-    "test": "echo 'renderer not implemented yet'"
+    "test": "npm run build && node ./scripts/verify-interactions.mjs"
   },
   "dependencies": {
     "react-reconciler": "0.33.0"
