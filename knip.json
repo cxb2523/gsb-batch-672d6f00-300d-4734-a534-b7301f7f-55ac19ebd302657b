@@ -1,0 +1,39 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "workspaces": {
+    ".": {
+      "project": [
+        "src/**/*.ts"
+      ],
+      "ignoreDependencies": [
+        "@antfu/utils",
+        "taze",
+        "@antfu/skills"
+      ]
+    },
+    "training": {
+      "project": [
+        "src/**/*.ts"
+      ],
+      "ignoreDependencies": [
+        "@carbon/icons",
+        "@fortawesome/fontawesome-free",
+        "@iconify/json",
+        "@mdi/svg",
+        "@primer/octicons",
+        "@tabler/icons",
+        "ionicons",
+        "lucide-static"
+      ],
+      "ignoreBinaries": [
+        "uv"
+      ]
+    },
+    "playground": {
+      "project": [
+        "src/**/*.{ts,vue}",
+        "scripts/**/*.ts"
+      ]
+    }
+  }
+}
