@@ -315,6 +315,7 @@ async function main() {
         await noWebGL.close();
 
         await require('./helpers/manual-issues.cjs')(browser, url);
+        await require('./helpers/scene-lifecycle.cjs')(browser, url);
 
         const suite = await browser.newPage();
         await suite.goto(pathToFileURL(path.resolve(__dirname, '../test_suite.html')).href, { waitUntil: 'load', timeout: 60000 });

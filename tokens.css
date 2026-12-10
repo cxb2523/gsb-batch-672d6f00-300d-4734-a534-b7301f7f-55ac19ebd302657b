@@ -76,6 +76,10 @@
   --scene-grid: #1e293b;
   --scene-grid-major: #475569;
   --scene-shell: #334155;
+  --scene-box-edge: #e2e8f0;
+  --scene-selection: #22d3ee;
+  --scene-shadow-color: #000000;
+  --scene-shadow-opacity: 0.14;
   --overlay-scrim: rgba(7, 11, 18, 0.78);
   --hud-bg: rgba(18, 25, 35, 0.9);
   --shadow-elevated: 0 8px 24px rgba(0, 0, 0, 0.36);
@@ -115,6 +119,10 @@
   --scene-grid: #dce4ee;
   --scene-grid-major: #94a3b8;
   --scene-shell: #cbd5e1;
+  --scene-box-edge: #0f172a;
+  --scene-selection: #0891b2;
+  --scene-shadow-color: #0f172a;
+  --scene-shadow-opacity: 0.14;
   --overlay-scrim: rgba(15, 23, 42, 0.45);
   --hud-bg: rgba(255, 255, 255, 0.92);
   --shadow-elevated: 0 8px 24px rgba(15, 23, 42, 0.12);

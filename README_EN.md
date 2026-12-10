@@ -101,7 +101,7 @@ With Chrome and a local or global installation of `puppeteer-core`, run `npm run
 - No remote runtime requests are needed. The page CSP blocks network connections, inline scripts, embedded objects, and form submissions. Inline styles remain enabled for the live 3D controls.
 - Only theme and guide preferences use local storage; inventory/layouts remain in the current tab. There is no server or account storage.
 
-See [the optimization and review record](docs/optimization-review.md) (Chinese) for verified changes and remaining limits.
+See [the optimization and review record](docs/optimization-review.md) and [the 3D view lifecycle fix record](docs/scene-lifecycle.md) (Chinese) for verified changes and remaining limits.
 
 ## 📖 Core Algorithmic Details
 

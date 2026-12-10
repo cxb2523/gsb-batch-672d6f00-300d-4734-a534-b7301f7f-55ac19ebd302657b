@@ -84,8 +84,8 @@ function escapeHtml(value) {
     })[char]);
 }
 
-function sceneColor(name) {
-    return getComputedStyle(document.body).getPropertyValue('--scene-' + name).trim();
+function sceneColor(name, fallback = '') {
+    return getComputedStyle(document.body).getPropertyValue('--scene-' + name).trim() || fallback;
 }
 
 function readPreference(key) {
@@ -330,6 +330,135 @@ function disposeMesh(mesh) {
     });
 }
 
+// Detach first, then release GPU resources. Removing before disposing means a
+// frame can never render an object whose buffers are already gone, and the
+// detach step makes repeated calls harmless when an object is already removed.
+function disposeObject3D(object) {
+    if (!object) return;
+    object.parent?.remove(object);
+    // If the object being released owns (or is) the selection outline, drop the
+    // dangling reference so a later theme/selection pass cannot touch disposed
+    // buffers twice.
+    if (selectionBoxHelper && (object === selectionBoxHelper || object === selectionBoxHelper.parent)) {
+        selectionBoxHelper = null;
+    }
+    disposeMesh(object);
+}
+
+function sceneNumber(name, fallback) {
+    const value = Number.parseFloat(sceneColor(name, ''));
+    return Number.isFinite(value) ? value : fallback;
+}
+
+// The floor grid bakes its two colors into per-vertex colors at construction
+// time, so a theme change repaints those vertices in place. Keeping the same
+// GridHelper instance avoids a remove/re-add gap that would flash the floor.
+function paintGridTheme(grid) {
+    if (!grid?.geometry) return;
+    const attribute = grid.geometry.getAttribute('color');
+    if (!attribute) return;
+    const divisions = grid.userData.divisions || 40;
+    const minor = new THREE.Color(sceneColor('grid', '#1e293b'));
+    const major = new THREE.Color(sceneColor('grid-major', '#475569'));
+    const colors = [minor, major];
+    for (let line = 0; line <= divisions; line++) {
+        const color = line === divisions / 2 ? colors[1] : colors[0];
+        for (let vertex = 0; vertex < 4; vertex++) {
+            const offset = (line * 4 + vertex) * 3;
+            if (offset + 2 >= attribute.array.length) break;
+            attribute.array[offset] = color.r;
+            attribute.array[offset + 1] = color.g;
+            attribute.array[offset + 2] = color.b;
+        }
+    }
+    attribute.needsUpdate = true;
+}
+
+function createFloorGrid() {
+    const grid = new THREE.GridHelper(200, 40, sceneColor('grid-major', '#475569'), sceneColor('grid', '#1e293b'));
+    grid.userData.divisions = 40;
+    grid.position.y = SCENE_FLOOR_Y;
+    grid.visible = document.getElementById('view-toggle-grid')?.classList.contains('active') !== false;
+    return grid;
+}
+
+function boxEdgeColor() {
+    return sceneColor('box-edge', '#0f172a');
+}
+
+function selectionColor() {
+    return sceneColor('selection', '#06b6d4');
+}
+
+// Recolor every cargo-box outline so edges stay legible in both themes.
+function applyBoxEdgeTheme() {
+    const color = boxEdgeColor();
+    renderedItemMeshes.forEach(mesh => {
+        mesh.userData.edgeLines?.material?.color?.set(color);
+    });
+}
+
+function applyShadowTheme() {
+    if (!shadowPlane?.material) return;
+    shadowPlane.material.color.set(sceneColor('shadow-color', '#000000'));
+    shadowPlane.material.opacity = sceneNumber('shadow-opacity', 0.14);
+}
+
+// Everything whose geometry depends on the current bin size lives here: grid
+// extent, ground shadow coverage, axes placement, light positions and the
+// directional-light shadow frustum. Called on every size change so a resize
+// can never leave a helper sized for the previous bin.
+function applyBinScale() {
+    if (!lastBinDimensions) return;
+    const { l, w, h } = lastBinDimensions;
+    const maxDim = Math.max(w, h, l);
+    const gridScale = Math.max(0.25, maxDim / 100);
+
+    if (gridHelper) {
+        gridHelper.position.y = SCENE_FLOOR_Y;
+        gridHelper.scale.set(gridScale, 1, gridScale);
+    }
+    if (shadowPlane) {
+        shadowPlane.scale.set(gridScale * 2, gridScale * 2, 1);
+        shadowPlane.position.y = SCENE_FLOOR_Y - 0.05;
+    }
+    if (axesHelper) {
+        const margin = Math.max(2, maxDim * 0.12);
+        const axesScale = Math.max(0.2, (maxDim * 0.35) / 24);
+        axesHelper.scale.set(axesScale, axesScale, axesScale);
+        axesHelper.position.set(-w / 2 - margin, SCENE_FLOOR_Y + 0.05, -l / 2 - margin);
+    }
+    if (dirLight) {
+        const shadowRange = Math.max(60, maxDim * 1.4);
+        dirLight.position.set(maxDim * 1.4, maxDim * 2.2, maxDim * 1.1);
+        dirLight.shadow.camera.left = -shadowRange;
+        dirLight.shadow.camera.right = shadowRange;
+        dirLight.shadow.camera.top = shadowRange;
+        dirLight.shadow.camera.bottom = -shadowRange;
+        dirLight.shadow.camera.far = Math.max(300, maxDim * 6);
+        dirLight.shadow.camera.updateProjectionMatrix();
+    }
+    if (pointLight) {
+        pointLight.position.set(-maxDim, maxDim, -maxDim);
+        pointLight.distance = Math.max(200, maxDim * 4);
+    }
+}
+
+// Apply the current theme to the whole 3D scene without rebuilding anything:
+// a property change is synchronous, so no stale frame can be drawn and no
+// geometry/material churn accumulates across repeated switches.
+function applySceneTheme() {
+    if (!scene) return;
+    scene.background.set(sceneColor('background', '#0d131c'));
+    if (containerMesh) containerMesh.material.color.set(sceneColor('shell', '#334155'));
+    if (containerEdges) containerEdges.material.color.set(sceneColor('edge', '#60a5fa'));
+    if (gridHelper) paintGridTheme(gridHelper);
+    applyShadowTheme();
+    applyBoxEdgeTheme();
+    if (selectionBoxHelper) selectionBoxHelper.material.color.set(selectionColor());
+    requestRender();
+}
+
 function stripRotateTrackballHandles(controls) {
     for (const group of [controls._gizmo?.gizmo?.rotate, controls._gizmo?.picker?.rotate]) {
         if (!group) continue;
@@ -348,7 +477,7 @@ function init3DScene() {
     const height = container.clientHeight || 480;
 
     scene = new THREE.Scene();
-    scene.background = new THREE.Color(sceneColor('background'));
+    scene.background = new THREE.Color(sceneColor('background', '#0d131c'));
 
     camera = new THREE.PerspectiveCamera(45, width / height, 0.5, 2000);
     camera.position.set(70, 70, 100);
@@ -412,8 +541,7 @@ function init3DScene() {
     pointLight.position.set(-60, 70, -60);
     scene.add(pointLight);
 
-    gridHelper = new THREE.GridHelper(200, 40, sceneColor('grid-major'), sceneColor('grid'));
-    gridHelper.position.y = SCENE_FLOOR_Y;
+    gridHelper = createFloorGrid();
     scene.add(gridHelper);
 
     axesHelper = new THREE.AxesHelper(24);
@@ -426,6 +554,7 @@ function init3DScene() {
     shadowPlane.rotation.x = -Math.PI / 2;
     shadowPlane.position.y = SCENE_FLOOR_Y - 0.05;
     shadowPlane.receiveShadow = true;
+    applyShadowTheme();
     scene.add(shadowPlane);
 
     resizeObserver = new ResizeObserver(onWindowResize);
@@ -535,6 +664,41 @@ function fitCamera(viewPreset = currentViewPreset || 'iso') {
     requestRender();
 }
 
+function rebuildContainerFrame(l, w, h) {
+    // Swap the frame in one synchronous step: build the replacement meshes
+    // before removing the old ones so the view never shows a frameless frame,
+    // then release the previous geometry/material once they are detached.
+    const isWireframeActive = document.getElementById('view-toggle-wireframe').classList.contains('active');
+    const opacityValue = isWireframeActive ? 0.0 : (Number(document.getElementById('view-opacity').value) / 100);
+
+    const geometry = new THREE.BoxGeometry(w, h, l);
+    const material = new THREE.MeshStandardMaterial({
+        color: sceneColor('shell', '#334155'),
+        transparent: true,
+        opacity: opacityValue,
+        roughness: 0.15,
+        metalness: 0.05,
+        side: THREE.BackSide,
+        depthWrite: false
+    });
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.position.set(0, SCENE_FLOOR_Y + h / 2, 0);
+
+    const edgesGeo = new THREE.EdgesGeometry(geometry);
+    const edgesMat = new THREE.LineBasicMaterial({ color: sceneColor('edge', '#60a5fa'), linewidth: 2 });
+    const edges = new THREE.LineSegments(edgesGeo, edgesMat);
+    edges.position.copy(mesh.position);
+
+    const oldMesh = containerMesh;
+    const oldEdges = containerEdges;
+    containerMesh = mesh;
+    containerEdges = edges;
+    scene.add(mesh);
+    scene.add(edges);
+    disposeObject3D(oldMesh);
+    disposeObject3D(oldEdges);
+}
+
 function updateContainer3D() {
     let l, w, h;
     try {
@@ -557,66 +721,8 @@ function updateContainer3D() {
         return;
     }
 
-    if (containerMesh) {
-        disposeMesh(containerMesh);
-        scene.remove(containerMesh);
-    }
-    if (containerEdges) {
-        disposeMesh(containerEdges);
-        scene.remove(containerEdges);
-    }
-
-    const isWireframeActive = document.getElementById('view-toggle-wireframe').classList.contains('active');
-    const opacityValue = isWireframeActive ? 0.0 : (Number(document.getElementById('view-opacity').value) / 100);
-
-    const geometry = new THREE.BoxGeometry(w, h, l);
-    const material = new THREE.MeshStandardMaterial({
-        color: sceneColor('shell'),
-        transparent: true,
-        opacity: opacityValue,
-        roughness: 0.15,
-        metalness: 0.05,
-        side: THREE.BackSide,
-        depthWrite: false
-    });
-    containerMesh = new THREE.Mesh(geometry, material);
-    containerMesh.position.set(0, SCENE_FLOOR_Y + h / 2, 0);
-    scene.add(containerMesh);
-
-    const edgesGeo = new THREE.EdgesGeometry(geometry);
-    const edgesMat = new THREE.LineBasicMaterial({ color: sceneColor('edge'), linewidth: 2 });
-    containerEdges = new THREE.LineSegments(edgesGeo, edgesMat);
-    containerEdges.position.copy(containerMesh.position);
-    scene.add(containerEdges);
-
-    const maxDim = Math.max(w, h, l);
-    const gridScale = Math.max(0.25, maxDim / 100);
-    gridHelper.position.y = SCENE_FLOOR_Y;
-    gridHelper.scale.set(gridScale, 1, gridScale);
-    shadowPlane.scale.set(gridScale * 2, gridScale * 2, 1);
-    shadowPlane.position.y = SCENE_FLOOR_Y - 0.05;
-
-    if (axesHelper) {
-        const margin = Math.max(2, maxDim * 0.12);
-        const axesScale = Math.max(0.2, (maxDim * 0.35) / 24);
-        axesHelper.scale.set(axesScale, axesScale, axesScale);
-        axesHelper.position.set(-w / 2 - margin, SCENE_FLOOR_Y + 0.05, -l / 2 - margin);
-    }
-
-    if (dirLight) {
-        const shadowRange = Math.max(60, maxDim * 1.4);
-        dirLight.position.set(maxDim * 1.4, maxDim * 2.2, maxDim * 1.1);
-        dirLight.shadow.camera.left = -shadowRange;
-        dirLight.shadow.camera.right = shadowRange;
-        dirLight.shadow.camera.top = shadowRange;
-        dirLight.shadow.camera.bottom = -shadowRange;
-        dirLight.shadow.camera.far = Math.max(300, maxDim * 6);
-        dirLight.shadow.camera.updateProjectionMatrix();
-    }
-    if (pointLight) {
-        pointLight.position.set(-maxDim, maxDim, -maxDim);
-        pointLight.distance = Math.max(200, maxDim * 4);
-    }
+    rebuildContainerFrame(l, w, h);
+    applyBinScale();
 
     orbitControls.target.set(0, SCENE_FLOOR_Y + h / 2, 0);
     updateManualSliderBounds();
@@ -624,12 +730,23 @@ function updateContainer3D() {
     if (dimensionsChanged) {
         invalidateAutoLayout();
         fitCamera();
-        if (placedItems.length > 0) {
-            placedItems.forEach(item => {
-                clampItemPosition(item);
-                const mesh = renderedItemMeshes.get(item.id);
-                if (mesh) updateMeshPosition(mesh, item);
-            });
+        if (activeMode === 'manual') {
+            // The stored layout is authoritative; rebuild any missing mesh,
+            // drop orphans, then re-clamp positions to the new bounds in one pass.
+            placedItems.forEach(clampItemPosition);
+            reconcileManualMeshes();
+            // The selected mesh may have been recreated at a new size; re-point
+            // the gizmo/selection helper at the live object instead of a stale one.
+            if (selectedPlacedItem) {
+                const tracked = renderedItemMeshes.get(selectedPlacedItem.id) || null;
+                const needsReattach = tracked && (tracked !== selectedBoxMesh || selectionBoxHelper?.parent !== tracked);
+                selectedBoxMesh = tracked;
+                if (needsReattach) {
+                    transformControls?.attach(tracked);
+                    transformControls?.setMode(gizmoMode);
+                    createSelectionHelper(tracked);
+                }
+            }
             checkManualPlacementCollisions();
             renderPlacedItemsListUI();
             updateCoordUI();
@@ -781,29 +898,79 @@ function createBoxMesh(item) {
     mesh.receiveShadow = true;
 
     const edgesGeo = new THREE.EdgesGeometry(geometry);
-    const edgesMat = new THREE.LineBasicMaterial({ color: 0x0f172a, linewidth: 1.5 });
-    mesh.add(new THREE.LineSegments(edgesGeo, edgesMat));
+    const edgesMat = new THREE.LineBasicMaterial({ color: boxEdgeColor(), linewidth: 1.5 });
+    const edgeLines = new THREE.LineSegments(edgesGeo, edgesMat);
+    mesh.add(edgeLines);
+    mesh.userData.edgeLines = edgeLines;
 
     updateMeshPosition(mesh, item);
     return mesh;
 }
 
 function updateMeshPosition(mesh, item) {
-    const { l: binL, w: binW } = lastBinDimensions;
+    const { l: binL, w: binW } = lastBinDimensions || { l: 60, w: 40 };
     const x3d = item.x + item.rw / 2 - binW / 2;
     const y3d = SCENE_FLOOR_Y + item.rh / 2 + item.y;
     const z3d = item.z + item.rd / 2 - binL / 2;
     mesh.position.set(x3d, y3d, z3d);
 }
 
+// Rebuild the rendered set so it matches placedItems exactly: one mesh per id,
+// each attached to the scene, positions in sync, no orphans or duplicates.
+// Idempotent — if state already matches, nothing is rebuilt or disposed.
+function reconcileManualMeshes() {
+    if (!scene) return;
+    const liveIds = new Set(placedItems.map(item => item.id));
+
+    for (const [id, mesh] of [...renderedItemMeshes.entries()]) {
+        if (!liveIds.has(id) || mesh.parent !== scene) {
+            disposeObject3D(mesh);
+            renderedItemMeshes.delete(id);
+        }
+    }
+    placedItems.forEach(item => {
+        if (!renderedItemMeshes.has(item.id)) {
+            const mesh = createBoxMesh(item);
+            scene.add(mesh);
+            renderedItemMeshes.set(item.id, mesh);
+        } else {
+            updateMeshPosition(renderedItemMeshes.get(item.id), item);
+        }
+    });
+}
+
+// Same guarantee for auto mode: rendered meshes equal the first `stepCount`
+// packed items, keyed by id, with no leftovers from earlier layouts.
+function reconcileAutoMeshes(stepCount) {
+    if (!scene) return;
+    const limit = Math.max(0, Math.min(stepCount, autoPackedItems.length));
+    const visibleItems = autoPackedItems.slice(0, limit);
+    const visibleIds = new Set(visibleItems.map(item => item.id));
+
+    for (const [id, mesh] of [...renderedItemMeshes.entries()]) {
+        if (!visibleIds.has(id) || mesh.parent !== scene) {
+            disposeObject3D(mesh);
+            renderedItemMeshes.delete(id);
+        }
+    }
+    visibleItems.forEach(item => {
+        if (!renderedItemMeshes.has(item.id)) {
+            const mesh = createBoxMesh(item);
+            scene.add(mesh);
+            renderedItemMeshes.set(item.id, mesh);
+        } else {
+            updateMeshPosition(renderedItemMeshes.get(item.id), item);
+        }
+    });
+}
+
 function clearRenderedBoxes() {
     removeSelectionHelper();
-    renderedItemMeshes.forEach(mesh => {
-        scene?.remove(mesh);
-        disposeMesh(mesh);
-    });
+    transformControls?.detach();
+    renderedItemMeshes.forEach(mesh => disposeObject3D(mesh));
     renderedItemMeshes.clear();
-    if (transformControls) transformControls.detach();
+    selectedPlacedItem = null;
+    selectedBoxMesh = null;
     requestRender();
 }
 
@@ -1020,22 +1187,7 @@ async function calculatePacking(explore = false) {
 }
 
 function showStep(stepCount) {
-    for (let i = 0; i < autoPackedItems.length; i++) {
-        const item = autoPackedItems[i];
-        const hasMesh = renderedItemMeshes.has(item.id);
-        if (i < stepCount) {
-            if (!hasMesh) {
-                const mesh = createBoxMesh(item);
-                scene.add(mesh);
-                renderedItemMeshes.set(item.id, mesh);
-            }
-        } else if (hasMesh) {
-            const mesh = renderedItemMeshes.get(item.id);
-            scene.remove(mesh);
-            disposeMesh(mesh);
-            renderedItemMeshes.delete(item.id);
-        }
-    }
+    reconcileAutoMeshes(stepCount);
     requestRender();
 }
 
@@ -1148,8 +1300,12 @@ async function manuallyPlaceItem(invItem) {
             }
         }
         closeOverlay('loading-modal');
+        // A mode switch can land on an `await` boundary and clear/replace the
+        // rendered set. Reconcile against the current mode so no manual mesh
+        // survives into auto mode and no item is duplicated when switching back.
         if (activeMode === 'manual') {
-            if (lastItem) selectPlacedItemById(lastItem.id);
+            reconcileManualMeshes();
+            if (lastItem && renderedItemMeshes.has(lastItem.id)) selectPlacedItemById(lastItem.id);
             updateInventorySummary();
             setWorkspaceStatus(`${controller.signal.aborted ? '已取消，' : ''}本次已放入 ${added} / ${quantity} 件 ${invItem.name}`);
             if (!controller.signal.aborted && added < quantity) {
@@ -1227,7 +1383,7 @@ function setGizmoMode(mode) {
 function createSelectionHelper(mesh) {
     removeSelectionHelper();
     const edgesGeo = new THREE.EdgesGeometry(mesh.geometry);
-    const edgesMat = new THREE.LineBasicMaterial({ color: 0x06b6d4, linewidth: 3 });
+    const edgesMat = new THREE.LineBasicMaterial({ color: selectionColor(), linewidth: 3 });
     selectionBoxHelper = new THREE.LineSegments(edgesGeo, edgesMat);
     selectionBoxHelper.scale.set(1.02, 1.02, 1.02);
     mesh.add(selectionBoxHelper);
@@ -1235,8 +1391,7 @@ function createSelectionHelper(mesh) {
 
 function removeSelectionHelper() {
     if (selectionBoxHelper) {
-        selectionBoxHelper.parent?.remove(selectionBoxHelper);
-        disposeMesh(selectionBoxHelper);
+        disposeObject3D(selectionBoxHelper);
     }
     selectionBoxHelper = null;
 }
@@ -1359,6 +1514,7 @@ function applyItemRotation(rot, { keepCenter = true } = {}) {
     const centerZ = selectedPlacedItem.z + selectedPlacedItem.rd / 2;
 
     removeSelectionHelper();
+    transformControls?.detach();
     selectedPlacedItem.setRotation(rot);
 
     if (keepCenter) {
@@ -1367,13 +1523,13 @@ function applyItemRotation(rot, { keepCenter = true } = {}) {
     }
     clampItemPosition(selectedPlacedItem);
 
-    scene.remove(selectedBoxMesh);
-    disposeMesh(selectedBoxMesh);
-
+    const oldMesh = selectedBoxMesh;
+    renderedItemMeshes.delete(selectedPlacedItem.id);
     const newMesh = createBoxMesh(selectedPlacedItem);
     scene.add(newMesh);
     renderedItemMeshes.set(selectedPlacedItem.id, newMesh);
     selectedBoxMesh = newMesh;
+    disposeObject3D(oldMesh);
 
     transformControls.attach(selectedBoxMesh);
     transformControls.setMode(gizmoMode);
@@ -1490,8 +1646,7 @@ function removeSelectedPlacedItem() {
     placedItems = placedItems.filter(item => item.id !== id);
     const mesh = renderedItemMeshes.get(id);
     if (mesh) {
-        scene.remove(mesh);
-        disposeMesh(mesh);
+        disposeObject3D(mesh);
         renderedItemMeshes.delete(id);
     }
 
@@ -1696,24 +1851,7 @@ function solveCargoQuantities() {
 // 10. 主题同步与模式切换
 // ==========================================
 function syncThreeTheme() {
-    if (!scene) return;
-    scene.background.set(sceneColor('background'));
-
-    if (gridHelper) {
-        scene.remove(gridHelper);
-        disposeMesh(gridHelper);
-        gridHelper = new THREE.GridHelper(200, 40, sceneColor('grid-major'), sceneColor('grid'));
-        gridHelper.position.y = SCENE_FLOOR_Y;
-        const maxDim = Math.max(lastBinDimensions?.w || 40, lastBinDimensions?.h || 50, lastBinDimensions?.l || 60);
-        const gridScale = Math.max(0.25, maxDim / 100);
-        gridHelper.scale.set(gridScale, 1, gridScale);
-        gridHelper.visible = document.getElementById('view-toggle-grid').classList.contains('active');
-        scene.add(gridHelper);
-    }
-
-    if (containerMesh) containerMesh.material.color.set(sceneColor('shell'));
-    if (containerEdges) containerEdges.material.color.set(sceneColor('edge'));
-    requestRender();
+    applySceneTheme();
 }
 
 function switchMode(mode) {
@@ -1747,7 +1885,7 @@ function switchMode(mode) {
         selectedBoxMesh = null;
         document.getElementById('collision-alert').style.display = 'none';
         document.getElementById('anim-section').style.display = autoPackedItems.length ? 'block' : 'none';
-        showStep(animationStep);
+        reconcileAutoMeshes(animationStep);
     } else {
         tabAuto.classList.remove('active');
         tabAuto.setAttribute('aria-selected', 'false');
@@ -1758,11 +1896,7 @@ function switchMode(mode) {
         if (qtyLabel) qtyLabel.textContent = '每次放入';
         if (qtyInput && qtyInput.value === '8') qtyInput.value = '1';
 
-        placedItems.forEach(item => {
-            const mesh = createBoxMesh(item);
-            scene.add(mesh);
-            renderedItemMeshes.set(item.id, mesh);
-        });
+        reconcileManualMeshes();
         selectPlacedItemById(null);
         renderPlacedItemsListUI();
     }
@@ -1875,9 +2009,7 @@ function bindEvents() {
         }
         placedItems.push(deletedPlacement);
         if (activeMode === 'manual') {
-            const mesh = createBoxMesh(deletedPlacement);
-            scene.add(mesh);
-            renderedItemMeshes.set(deletedPlacement.id, mesh);
+            reconcileManualMeshes();
             selectPlacedItemById(deletedPlacement.id);
         }
         deletedPlacement = null;
@@ -2086,6 +2218,8 @@ function bindEvents() {
         const active = btn.classList.toggle('active');
         btn.setAttribute('aria-pressed', String(active));
         if (containerMesh) {
+            // A theme switch recolors the container shell; reapply the active
+            // opacity whenever only the wireframe flag changes to stay in sync.
             containerMesh.material.opacity = active ? 0.0 : parseFloat(document.getElementById('view-opacity').value) / 100;
             requestRender();
         }
@@ -2161,7 +2295,7 @@ window.onload = () => {
     const syncTheme = () => {
         applyTheme();
         themeSelect.value = themeMode;
-        document.querySelector('meta[name="theme-color"]').content = sceneColor('background');
+        document.querySelector('meta[name="theme-color"]').content = sceneColor('background', '#0d131c');
         syncThreeTheme();
     };
     syncTheme();
