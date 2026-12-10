@@ -162,6 +162,13 @@ upscaler.dispatchUpscale({ color: beautyColor, deltaTime }, camera); // + reacti
 - A split frame is in flight between the two calls (`upscaler.guidesPending`). Inside it,
   `dispatch()` and a second `dispatchGuides()` throw; finish with `dispatchUpscale()`.
   `dispatchUpscale()` without a preceding `dispatchGuides()` throws too.
+- The two stages are one frame: the guides an effect consumes and the output the late
+  stage writes always come from the same camera, jitter phase and history state.
+- A split frame whose late stage never runs is **dropped** by the next
+  `beginFrame()` (no reset): its early products are overwritten by the next frame's
+  early stage, and it does not consume the jitter phase the next frame reprojects
+  against. `guidesPending` clears. `configure()` / `resetHistory()` / `dispose()` drop
+  any split frame in flight the same way.
 - Frame-end bookkeeping (ping-pong flips, the history reset) happens once per frame: in
   `dispatch()`, in `dispatchUpscale()`, or, on the `guides` path, in `dispatchGuides()`.
 - `upscaler.gpuTimings` reports both submits together: the early stage's timings are held

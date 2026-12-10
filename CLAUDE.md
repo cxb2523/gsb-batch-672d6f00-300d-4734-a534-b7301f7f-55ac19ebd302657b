@@ -306,6 +306,7 @@ Read `packages/core/src/UpscalerCore.ts`, `packages/three/src/Upscaler.ts` and `
 These were discovered by reading three's source; they're non-obvious and easy to regress:
 
 1. **MRT routes by texture `.name`.** `renderer.setMRT(mrt({ output, velocity }))` matches attachments to render-target textures *by name*. The RT's `textures[0].name` / `[1].name` **must** be `'output'` / `'velocity'`. See `BenchPipeline.configure`.
+1a. **A frame has one identity across the monolithic and split forms** (`_frameStage` / `_frameOpened`). `beginFrame()` opens a frame; it completes with `dispatch()`/`encode()`, `dispatchUpscale()`/`encodeUpscale()`, or (guides path) `dispatchGuides()`/`encodeGuides()`, and each stage runs at most once in it (repeats throw before staging constants, so a rejected call leaves the frame untouched). A split frame whose late stage never runs is **dropped by the next `beginFrame()`** and the sequence steps back over its phase (it never accumulated anything — no reset; the next frame's early stage overwrites the abandoned guides). `resetHistory()`/`configure()`/`dispose()` drop an in-flight split too (otherwise its `dispatchUpscale()` would bind released textures). The core has no `endFrame()`: a completed frame closes itself, so a bare render loop (no `beginFrame()`) gets one implicit frame per dispatch. `_frameUndispatched` is only jitter bookkeeping; a staged stage sets it false (a dispatch that throws while encoding still consumed its phase). A paused split frame also clears `_shadingEncoded` (`_discardFrame`) so the next real frame primes the detector rather than comparing stale luma history. Tests: `UpscalerCore.test.ts` → held frames (dropped split, repeat rejection, next-frame phase) and the `jitter: false` branch of `beginFrame`.
 2. **`StorageTexture` defaults `generateMipmaps = true`** → three allocates a mip chain and the storage view breaks. The output texture sets `generateMipmaps = false`, and storage views are pinned to `{ baseMipLevel: 0, mipLevelCount: 1 }` (`_outputView()`). Keep both.
 3. **Combined depth-stencil formats need a depth-only view** (`{ aspect: 'depth-only' }`) to bind as `texture_depth_2d`. `_encodeTemporal` branches on `format.includes('stencil')`.
 4. **Reversed depth:** we read `renderer.reversedDepthBuffer` and set a flag; `linearizeDepth` in `common.ts` handles both conventions + ortho. If depth debug view is full-screen-flashing, this flag is the suspect.
@@ -452,7 +453,10 @@ composite.
   sampler on them is a WebGPU validation error). (2) Ping-ponged products resolve
   through `_latestDepthWrite`/`_latestHistoryWrite` (set at encode time), NOT the
   frame-end-flipped `_depthIndex`/`_historyIndex` — the getters must be correct
-  both mid-frame (between the split dispatches) and after the frame. (3) The
+  both mid-frame (between the split dispatches) and after the frame; a
+  `configure()` re-anchors both indices in `_allocateTextures` (after
+  `resetHistory` cleared the history they pointed at), and `_destroyTextures`
+  zeroes them so no released half is ever resolved. (3) The
   monolithic `dispatch()` stays one submit (`_encodeGuides` + `_encodeLate` on one
   encoder) — GPU-verified byte-identical (Q0 captures) and perf-neutral (−2.7%,
   within noise) against the pre-split pipeline; keep it that way. (4) A split
@@ -460,6 +464,10 @@ composite.
   replacing the map. (5) Frame-end bookkeeping (index flips, `_frameIndex`,
   `_pendingReset`) happens exactly once per frame: in `dispatch()`, in
   `dispatchUpscale()`, or — guides path only — in `dispatchGuides()`.
+  `_checkStage`/`_completeFrame` enforce the split lifecycle (one stage each
+  per frame; a repeat throws before staging); an abandoned split frame is
+  dropped by the next `beginFrame()` (phase rolled back, no reset —
+  see landmine 1a).
   `examples/12-temporal-guides` is the live reference + headless-verification
   target (it exposes `window.__guidesExample` — including `MomentsPass` and
   `THREE` — for the CDP harness). **TSL surface (M4):**

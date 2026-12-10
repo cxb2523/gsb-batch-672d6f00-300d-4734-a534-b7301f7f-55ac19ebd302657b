@@ -224,6 +224,182 @@ describe('UpscalerCore without an engine', () => {
         expect(writeTargets).toEqual(['upscale-constants-late']);
     });
 
+    //* Alternating monolithic and split frames (issue: the two forms must
+    //* behave identically in any order). Each frame stages one camera + one
+    //* jitter phase for both of its stages; the frame index advances once.
+    it('stages one camera and jitter phase per frame under any monolithic/split mix', async () => {
+        const { device, writes, writeTargets, gpu } = mockDevice();
+        const core = new UpscalerCore({ device: device as unknown as GPUDevice });
+        core.configure({ displayWidth: 640, displayHeight: 360, customUpscaleRatio: 2 });
+        await core.prepare();
+        const inputs = { color: gpu('color'), depth: gpu('depth'), velocity: gpu('velocity') };
+        const guides = { depth: inputs.depth, velocity: inputs.velocity };
+        // Each frame: a different camera far, and its own phase. Monolithic and
+        // split frames are interleaved in an irregular order.
+        const plan = ['mono', 'split', 'split', 'mono', 'split', 'mono', 'mono', 'split'] as const;
+        const snapshots: Array<{ frameIndex: number; far: number; early: number[]; late: number[] }> = [];
+
+        for (let frame = 0; frame < plan.length; frame++) {
+            const camera = { near: 0.1, far: 100 + frame, perspective: true };
+            core.beginFrame();
+            const f32 = (data: Uint32Array) => new Float32Array(data.buffer);
+            const upload = (label: string) => {
+                const index = writeTargets.lastIndexOf(label);
+                return index < 0 ? null : f32(writes[index]);
+            };
+            if (plan[frame] === 'mono') {
+                core.dispatch(inputs, camera);
+            } else {
+                core.dispatchGuides(guides, camera);
+                core.dispatchUpscale({ color: inputs.color }, camera);
+            }
+            const early = plan[frame] === 'split' ? upload('upscale-constants-early')! : null;
+            const late = upload('upscale-constants-late')!;
+            const read = (data: Float32Array) => ({
+                jitter: [data[8], data[9], data[10], data[11]],
+                near: data[14], far: data[15], frameIndex: new Uint32Array(data.buffer)[21],
+            });
+            const lateState = read(late);
+            expect(lateState.far).toBe(camera.far);
+            expect(lateState.frameIndex).toBe(frame);
+            if (early) {
+                // The guides stage's and the output stage's constants agree.
+                expect(read(early)).toEqual(lateState);
+            }
+            snapshots.push({ frameIndex: lateState.frameIndex, far: lateState.far, early: [], late: [] });
+        }
+        // One frame index per call pair, none skipped or repeated.
+        expect(snapshots.map((s) => s.frameIndex)).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+        expect(core.guidesPending).toBe(false);
+    });
+
+    it('drops a split frame on configure(), so the next frame is a clean whole', async () => {
+        const { device, gpu } = mockDevice();
+        const core = new UpscalerCore({ device: device as unknown as GPUDevice });
+        core.configure({ displayWidth: 64, displayHeight: 32, customUpscaleRatio: 2 });
+        await core.prepare();
+        const inputs = { color: gpu('color'), depth: gpu('depth'), velocity: gpu('velocity') };
+        core.beginFrame();
+        core.dispatchGuides({ depth: inputs.depth, velocity: inputs.velocity }, { near: 0.1, far: 100, perspective: true });
+        expect(core.guidesPending).toBe(true);
+        // A mid-split reconfigure must not leave the frame open over textures
+        // the reallocation just released.
+        core.configure({ displayWidth: 96, displayHeight: 48, customUpscaleRatio: 2 });
+        expect(core.guidesPending).toBe(false);
+        core.beginFrame();
+        core.dispatch(inputs, { near: 0.1, far: 100, perspective: true });
+        expect(core.guidesPending).toBe(false);
+    });
+
+    it('drops a split frame on resetHistory(), so the reset frame is whole', async () => {
+        const { device, gpu } = mockDevice();
+        const core = new UpscalerCore({ device: device as unknown as GPUDevice });
+        core.configure({ displayWidth: 64, displayHeight: 32, customUpscaleRatio: 2 });
+        await core.prepare();
+        const inputs = { color: gpu('color'), depth: gpu('depth'), velocity: gpu('velocity') };
+        const camera = { near: 0.1, far: 100, perspective: true };
+        core.beginFrame();
+        core.dispatchGuides({ depth: inputs.depth, velocity: inputs.velocity }, camera);
+        core.resetHistory();
+        expect(core.guidesPending).toBe(false);
+        core.beginFrame();
+        core.dispatch(inputs, camera);
+    });
+
+    //* Resource lifecycle: repeated reconfigure / path switches must free what
+    // they replace and never return a released allocation.
+    it('frees every allocation it replaces on reconfigure, without growth', async () => {
+        const { device } = mockDevice();
+        const destroyed: string[] = [];
+        let live = 0;
+        const allocateTexture = (descriptor: CoreTextureDescriptor): CoreTexture<{ name: string }> => {
+            live++;
+            const label = descriptor.label;
+            return {
+                gpu: device.createTexture() as unknown as GPUTexture,
+                handle: { name: label },
+                destroy: () => { live--; destroyed.push(label); },
+            };
+        };
+        const core = new UpscalerCore({ device: device as unknown as GPUDevice, allocateTexture });
+        const configs = [
+            { displayWidth: 64, displayHeight: 32, customUpscaleRatio: 2, path: 'temporal' as const },
+            { displayWidth: 96, displayHeight: 48, customUpscaleRatio: 3, path: 'temporal' as const },
+            { displayWidth: 96, displayHeight: 48, customUpscaleRatio: 3, path: 'spatial' as const },
+            { displayWidth: 64, displayHeight: 32, customUpscaleRatio: 2, path: 'temporal' as const },
+            { displayWidth: 64, displayHeight: 32, customUpscaleRatio: 2, path: 'guides' as const },
+        ];
+        for (let round = 0; round < 5; round++) {
+            for (const config of configs) core.configure(config);
+        }
+        // Net live allocations are the last configuration's set, not the sum.
+        expect(live).toBeGreaterThan(0);
+        expect(live).toBeLessThanOrEqual(12);
+        // Every allocation from earlier rounds was released exactly once, so
+        // an old round's set cannot still be in use. (The final guides config
+        // leaves its own products live; the last output config released all 20.)
+        expect(destroyed.filter((label) => label === 'upscale-output').length).toBe(20);
+        expect(destroyed.filter((label) => label === 'upscale-dilated-motion').length).toBe(19);
+    });
+
+    it('keeps the published guides pointing at the live allocations after reconfigure', async () => {
+        const { device } = mockDevice();
+        const handles: Array<{ name: string; destroyed: boolean }> = [];
+        const allocateTexture = (descriptor: CoreTextureDescriptor): CoreTexture<{ name: string; destroyed: boolean }> => {
+            const handle = { name: descriptor.label, destroyed: false };
+            handles.push(handle);
+            return {
+                gpu: device.createTexture() as unknown as GPUTexture,
+                handle,
+                destroy: () => { handle.destroyed = true; },
+            };
+        };
+        const core = new UpscalerCore({ device: device as unknown as GPUDevice, allocateTexture });
+        core.configure({ displayWidth: 64, displayHeight: 32, customUpscaleRatio: 2 });
+        const firstDepth = core.guides.dilatedDepth;
+        const firstHistory = core.guides.history;
+        core.configure({ displayWidth: 128, displayHeight: 64, customUpscaleRatio: 2 });
+        const secondDepth = core.guides.dilatedDepth as unknown as { destroyed: boolean; name: string };
+        const secondHistory = core.guides.history as unknown as { destroyed: boolean; name: string };
+        expect(secondDepth).not.toBe(firstDepth);
+        expect(secondDepth.destroyed).toBe(false);
+        expect(secondHistory.destroyed).toBe(false);
+        expect(secondDepth.name).toBe('upscale-dilated-depth-0');
+        expect(secondHistory.name).toBe('upscale-history-0');
+        // The replaced pair was released, so nothing can sample it by accident.
+        expect((firstDepth as unknown as { destroyed: boolean }).destroyed).toBe(true);
+        expect((firstHistory as unknown as { destroyed: boolean }).destroyed).toBe(true);
+    });
+
+    it('re-anchors the guides getters after a resize and never resolves a released half', async () => {
+        const { device } = mockDevice();
+        const allocateTexture = (descriptor: CoreTextureDescriptor): CoreTexture<{ name: string; destroyed: boolean }> => {
+            const handle = { name: descriptor.label, destroyed: false };
+            return {
+                gpu: device.createTexture() as unknown as GPUTexture,
+                handle,
+                destroy: () => { handle.destroyed = true; },
+            };
+        };
+        const core = new UpscalerCore({ device: device as unknown as GPUDevice, allocateTexture });
+        const camera = { near: 0.1, far: 100, perspective: true };
+        const inputs = { color: device.createTexture() as unknown as GPUTexture, depth: device.createTexture() as unknown as GPUTexture, velocity: device.createTexture() as unknown as GPUTexture };
+        core.configure({ displayWidth: 96, displayHeight: 48, customUpscaleRatio: 3 });
+        await core.prepare();
+        core.beginFrame();
+        core.dispatch(inputs, camera);
+        // Resize: the halves just written are released; every getter must name
+        // a live allocation of the new size for the next frame.
+        core.configure({ displayWidth: 128, displayHeight: 64, customUpscaleRatio: 2 });
+        for (const name of ['dilatedMotion', 'dilatedDepth', 'previousDepth', 'disocclusion', 'reactive', 'shadingChange', 'exposure', 'lockStatus', 'history'] as const) {
+            const handle = core.guides[name] as unknown as { destroyed: boolean; name: string } | null;
+            if (handle === null) continue;
+            expect(handle.destroyed, `${name} must resolve to a live allocation`).toBe(false);
+        }
+        core.beginFrame();
+        core.dispatch(inputs, camera);
+    });
+
     describe('every-texel exposure metering (NEXT-STEPS §17)', () => {
         const camera = { near: 0.1, far: 100, perspective: true };
         type Passes = Array<{ label?: string; dispatches: number[][] }>;
@@ -458,6 +634,25 @@ describe('UpscalerCore without an engine', () => {
             expect(shadingFlags(writes)).toBe(FLAG_SHADING_PRIME);
         });
 
+        // A split frame dropped before its late stage never encoded the
+        // detector, so the next real frame must prime it: its luma history is
+        // one phase behind the sequence and would otherwise be compared as if
+        // it were current.
+        it('primes after a split frame that turned the detector on but never finished', async () => {
+            const held = new Set<OptionalPass>(['shadingChange']);
+            const { core, inputs, writes } = await running(held);
+            held.clear();
+            core.beginFrame();
+            core.dispatchGuides({ depth: inputs.depth, velocity: inputs.velocity }, camera);
+            expect(shadingFlags(writes)).toBe(FLAG_SHADING_PRIME);
+            // No dispatchUpscale(): the next frame drops the abandoned split.
+            core.beginFrame();
+            core.dispatch(inputs, camera);
+            expect(shadingFlags(writes)).toBe(FLAG_SHADING_PRIME);
+            core.dispatch(inputs, camera);
+            expect(shadingFlags(writes)).toBe(FLAG_SHADING_CHANGE);
+        });
+
         it('turns a late debug view or every-texel metering on without a reset', async () => {
             const held = new Set<OptionalPass>(['debug', 'everyTexel']);
             const { core, inputs, writes, passes } = await running(held);
@@ -640,6 +835,70 @@ describe('UpscalerCore without an engine', () => {
             expect(core.guidesPending).toBe(true);
             core.encodeUpscale(encoder as unknown as GPUCommandEncoder, inputs, camera);
             expect(core.jitterPhase).toBe(2);
+        });
+
+        //* Frame identity: a split early stage that never gets its late stage
+        // must not consume the phase its history reprojects against, and the
+        // next frame must be a clean, fully usable frame.
+        it('drops an abandoned split frame without consuming its phase', async () => {
+            const { core, inputs, writes } = await temporal();
+            const guides = { depth: inputs.depth, velocity: inputs.velocity };
+            // Two real frames, then a split frame whose late stage is dropped.
+            for (let i = 0; i < 2; i++) {
+                core.beginFrame();
+                core.dispatch(inputs, camera);
+            }
+            core.beginFrame();
+            core.dispatchGuides(guides, camera);
+            expect(core.guidesPending).toBe(true);
+            expect(core.jitterPhase).toBe(3);
+            // The next beginFrame() rolls the unaccumulated phase back: the
+            // real frame after it is phase 3 again, not phase 4.
+            core.beginFrame();
+            expect(core.jitterPhase).toBe(3);
+            expect(core.guidesPending).toBe(false);
+            core.dispatch(inputs, camera);
+            expect(core.jitterPhase).toBe(3);
+            expect(lastFlags(writes) & FLAG_RESET).toBe(0);
+        });
+
+        it('rejects a repeat of either stage inside one frame', async () => {
+            const { core, inputs } = await temporal();
+            const guides = { depth: inputs.depth, velocity: inputs.velocity };
+            core.beginFrame();
+            core.dispatchGuides(guides, camera);
+            expect(() => core.dispatchGuides(guides, camera)).toThrow(/already ran/);
+            expect(() => core.dispatch(inputs, camera)).toThrow(/split frame/);
+            core.dispatchUpscale(inputs, camera);
+            // Neither rejection half-encoded a frame: the late stage is still
+            // the one that completes it, and the frame's output is written.
+            expect(core.guidesPending).toBe(false);
+        });
+
+        it('rejects the late stage without an early stage in the same frame', async () => {
+            const { core, inputs } = await temporal();
+            core.beginFrame();
+            expect(() => core.dispatchUpscale(inputs, camera)).toThrow(/dispatchGuides\(\) first/);
+            // Still one empty frame: the early stage can run and finish it.
+            core.dispatchGuides({ depth: inputs.depth, velocity: inputs.velocity }, camera);
+            core.dispatchUpscale(inputs, camera);
+            expect(core.guidesPending).toBe(false);
+        });
+
+        it('stages a real frame after an abandoned split with its own phase', async () => {
+            const { core, inputs, writes } = await temporal();
+            const guides = { depth: inputs.depth, velocity: inputs.velocity };
+            core.beginFrame();
+            core.dispatchGuides(guides, camera);
+            // The late stage never runs; the next frame must not reuse a stale
+            // guides-phase in its constants.
+            core.beginFrame();
+            core.dispatch(inputs, camera);
+            const f32 = new Float32Array(writes[writes.length - 1].buffer);
+            expect(f32[8]).toBe(Math.fround(core.jitter.x));
+            expect(f32[9]).toBe(Math.fround(core.jitter.y));
+            expect(f32[10]).toBe(Math.fround(core.jitterPrevious.x));
+            expect(f32[11]).toBe(Math.fround(core.jitterPrevious.y));
         });
 
         it('keeps a pending reset for the next dispatched frame', async () => {

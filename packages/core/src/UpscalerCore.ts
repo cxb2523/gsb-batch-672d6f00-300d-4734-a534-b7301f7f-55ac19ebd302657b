@@ -320,12 +320,24 @@ export class UpscalerCore<THandle = GPUTexture> {
     // Stable objects behind the public jitter getters (no per-read allocation).
     private readonly _jitterOut = { x: 0, y: 0 };
     private readonly _jitterPreviousOut = { x: 0, y: 0 };
-    // True from a beginFrame() that advanced the sequence until that frame's
-    // first dispatch. A frame that begins and never dispatches (an on-demand
-    // app redrawing only overlays composited after the upscaler, issue #92)
-    // is un-advanced by the next beginFrame(), so `jitterPrevious` stays the
-    // phase the history was rendered with and the cycle has no gaps.
+    // True from a beginFrame() that advanced the sequence until that frame
+    // completes (dispatch(), dispatchUpscale(), or the guides path's
+    // dispatchGuides()). A frame that begins and never completes (an on-demand
+    // app redrawing only overlays composited after the upscaler, issue #92, or
+    // a split frame whose late stage never runs) must not consume the phase its
+    // history was rendered with, so the next beginFrame() steps the sequence
+    // back before advancing and the cycle has no gaps.
     private _frameUndispatched = false;
+    // Frame identity for the split/monolithic lifecycle (temporal and guides
+    // paths): a beginFrame() opens a frame, each stage may run at most once in
+    // it, and a split frame is only completed by its late stage. `_frameStage`:
+    // 0 = no stage yet, 1 = the early stage ran (split in flight), 2 = the
+    // frame completed (closed by the next stage call or beginFrame).
+    // `_frameOpened`: the frame came from an explicit beginFrame(), which
+    // decides whether a finished frame auto-closes (bare render loop) or needs
+    // the next beginFrame().
+    private _frameStage: 0 | 1 | 2 = 0;
+    private _frameOpened = false;
     private _frameIndex = 0;
     private _pendingReset = true;
     private _warnedMsaa = false;
@@ -687,10 +699,8 @@ export class UpscalerCore<THandle = GPUTexture> {
     configure(config: UpscalerConfig): void {
         this._ensureResources();
 
-        // A new pass graph: samples still in flight from the old one must not
-        // land in gpuTimings after it.
-        this._timer?.reset();
-        this._path = config.path ?? 'temporal';
+        // Validate before touching any state: a rejected configure leaves the
+        // current configuration (and any split frame in flight) intact.
         const depthMode = config.depthMode ?? 'hardware';
         if (depthMode !== 'hardware' && depthMode !== 'linear') {
             throw new Error(`@pmndrs/upscaler: unknown depthMode '${String(depthMode)}' (expected 'hardware' or 'linear').`);
@@ -698,6 +708,11 @@ export class UpscalerCore<THandle = GPUTexture> {
         if (depthMode === 'linear' && this._crossFrameReconstruct) {
             throw new Error("@pmndrs/upscaler: the bench cross-frame reconstruct identities read hardware depth only.");
         }
+
+        // A new pass graph: samples still in flight from the old one must not
+        // land in gpuTimings after it.
+        this._timer?.reset();
+        this._path = config.path ?? 'temporal';
         this._depthMode = depthMode;
         this._jitterEnabled = config.jitter ?? true;
         this._displayWidth = Math.max(1, Math.floor(config.displayWidth));
@@ -892,8 +907,12 @@ export class UpscalerCore<THandle = GPUTexture> {
     resetHistory(): void {
         this._pendingReset = true;
         this._jitter.reset();
-        // The reset defines the sequence position; nothing left to roll back.
+        // The reset defines the sequence position; nothing left to roll back,
+        // and any abandoned split frame is superseded by the reset frame.
+        this._frameStage = 0;
+        this._frameOpened = false;
         this._frameUndispatched = false;
+        this._guidesPending = false;
     }
 
     //* Frame Lifecycle
@@ -906,20 +925,53 @@ export class UpscalerCore<THandle = GPUTexture> {
      * temporal path still reprojects and accumulates, it just doesn't add the
      * sub-pixel offset).
      *
-     * A frame counts once it dispatches ({@link dispatch}, {@link encode},
-     * {@link dispatchGuides} or {@link encodeGuides}). If the previous
-     * `beginFrame()` never reached one — a held frame that redraws only what
-     * is composited after the upscaler — this call reuses that frame's phase
-     * instead of advancing past it, so held frames leave {@link jitterPhase},
-     * {@link jitterPrevious} and the frame-end bookkeeping as if they had
-     * never begun (docs/engine-contract.md#held-frames).
+     * A frame counts once it completes: a monolithic {@link dispatch} /
+     * {@link encode}, a split frame's {@link dispatchUpscale} /
+     * {@link encodeUpscale}, or — on the `guides` path — its
+     * {@link dispatchGuides} / {@link encodeGuides}. If the previous frame
+     * never completed, this call rolls it back before advancing: a frame that
+     * never reached any stage (an on-demand app redrawing only what is
+     * composited after the upscaler) reuses that frame's phase, so
+     * {@link jitterPhase}, {@link jitterPrevious} and the frame-end
+     * bookkeeping behave as if it had never begun (issue #92). A split frame
+     * whose late stage never ran is dropped the same way — an early stage with
+     * no late stage never accumulated anything, so it must not consume the
+     * phase its next frame reprojects against, and the frame's optional-pass
+     * bookkeeping resets so the next real frame primes cleanly
+     * (docs/engine-contract.md#held-frames).
      * @returns This frame's jitter (the {@link jitter} object), or `null` when
      * there is nothing to apply
      */
     beginFrame(): JitterOffset | null {
-        if (!this._jittering) return null;
-        if (this._frameUndispatched) this._jitter.retreat();
+        if (!this._jittering) {
+            // No jitter to apply, but the split-frame lifecycle still applies:
+            // an early stage with no late stage in a jitter-off temporal run
+            // must not leave a frame permanently in flight.
+            if (this._frameStage === 1) this._discardFrame();
+            this._frameStage = 0;
+            this._frameOpened = true;
+            this._frameUndispatched = false;
+            return null;
+        }
+        if (this._frameStage === 1) {
+            // A split frame's early stage ran but its late stage never will.
+            // History never accumulated it, so it must not consume a phase:
+            // roll the sequence back and drop the frame's bookkeeping, or the
+            // cycle would carry a gap and the next frame would reproject
+            // against a phase its history was not rendered with. No reset —
+            // the dropped frame's guide writes are overwritten by the next
+            // frame's early stage, and the scatter ping-pong stays valid.
+            this._jitter.retreat();
+            this._discardFrame();
+        } else if (this._frameUndispatched) {
+            // Held frame (issue #92): begun but no stage ran, so reuse its
+            // phase instead of advancing past it — `jitterPrevious` must stay
+            // the phase the history holds.
+            this._jitter.retreat();
+        }
         this._jitter.advance();
+        this._frameOpened = true;
+        this._frameStage = 0;
         this._frameUndispatched = true;
         return this.jitter;
     }
@@ -957,21 +1009,17 @@ export class UpscalerCore<THandle = GPUTexture> {
     }
 
     private _stageFrame(inputs: DispatchInputs, camera: FrameCamera): void {
-        this._startDispatch();
         if (this._path === 'guides') {
             throw new Error(
                 "@pmndrs/upscaler: the 'guides' path has no upscale — drive it with dispatchGuides().",
             );
         }
-        if (this._guidesPending) {
-            throw new Error(
-                '@pmndrs/upscaler: a split frame is in flight — finish it with dispatchUpscale() ' +
-                    'instead of dispatch().',
-            );
-        }
+        this._checkStage('monolithic');
+        this._startDispatch();
         if (!this._output || !this._outputGPU) {
             throw new Error('@pmndrs/upscaler: configure() must run before dispatch().');
         }
+        // Staged: this frame has consumed its phase even if encoding throws.
         this._frameUndispatched = false;
 
         // Only the temporal path encodes the guides stage.
@@ -1008,6 +1056,62 @@ export class UpscalerCore<THandle = GPUTexture> {
             this._historyIndex = 1 - this._historyIndex;
             this._depthIndex = 1 - this._depthIndex;
         }
+        this._completeFrame();
+    }
+
+    //* Frame Identity — a beginFrame() opens a frame; each stage runs at most
+    //* once in it, and a split frame is completed only by its late stage. A
+    //* stage that throws leaves the frame where it was (the caller can retry
+    //* the same stage), so misuse is rejected before anything is staged or
+    //* encoded, never silently producing a wrong picture
+    //* (docs/engine-contract.md#frames).
+
+    // Whether a dispatch may enter `stage` ('early' = guides, 'late' =
+    // upscale, 'monolithic' = both at once) for the current frame. A split
+    // frame is open from its early stage until its late one, so re-entering
+    // a stage there is the misuse to catch (it would come out wrong, not
+    // just waste a call). A completed frame is closed: the core has no
+    // endFrame(), its dispatch *is* the frame, so the next call starts the
+    // next one.
+    private _checkStage(stage: 'early' | 'late' | 'monolithic'): void {
+        if (this._frameStage === 2) this._frameStage = 0;
+        if (stage === 'late' && this._frameStage !== 1) {
+            throw new Error(
+                '@pmndrs/upscaler: call dispatchGuides() first (or use the all-in-one dispatch()).',
+            );
+        }
+        if (stage === 'monolithic' && this._frameStage === 1) {
+            throw new Error(
+                '@pmndrs/upscaler: a split frame is in flight — finish it with dispatchUpscale() ' +
+                    'instead of dispatch().',
+            );
+        }
+        if (stage === 'early' && this._frameStage === 1) {
+            throw new Error(
+                '@pmndrs/upscaler: dispatchGuides() already ran this frame — finish with dispatchUpscale().',
+            );
+        }
+    }
+
+    // Marks the current frame's late stage complete. Without an open
+    // beginFrame() (a bare render loop) the call also ends its own frame, so
+    // the next call starts clean instead of being rejected as a repeat.
+    private _completeFrame(): void {
+        this._frameStage = this._frameOpened ? 2 : 0;
+        this._frameUndispatched = false;
+    }
+
+    // Forgets an abandoned frame's GPU-side state so nothing from it reaches
+    // the next one. The early products this frame wrote are overwritten by the
+    // next frame's early stage, and the late-stage flags (detector/metring/
+    // debug) were never encoded, so the last completed frame's state stands.
+    private _discardFrame(): void {
+        this._frameStage = 0;
+        this._frameOpened = false;
+        this._frameUndispatched = false;
+        this._frameResetSignal = null;
+        this._guidesPending = false;
+        this._shadingPrime = false;
     }
 
     /**
@@ -1050,7 +1154,6 @@ export class UpscalerCore<THandle = GPUTexture> {
     }
 
     private _stageGuides(inputs: GuideDispatchInputs, camera: FrameCamera): void {
-        this._startDispatch();
         if (this._path !== 'temporal' && this._path !== 'guides') {
             throw new Error(
                 `@pmndrs/upscaler: dispatchGuides() requires the temporal or guides path (got '${this._path}').`,
@@ -1059,11 +1162,8 @@ export class UpscalerCore<THandle = GPUTexture> {
         if (!this._dilatedMotion) {
             throw new Error('@pmndrs/upscaler: configure() must run before dispatchGuides().');
         }
-        if (this._guidesPending) {
-            throw new Error(
-                '@pmndrs/upscaler: dispatchGuides() already ran this frame — finish with dispatchUpscale().',
-            );
-        }
+        this._checkStage('early');
+        this._startDispatch();
         this._frameUndispatched = false;
         this._writeConstants(this._constantsEarly, inputs, camera);
     }
@@ -1075,8 +1175,11 @@ export class UpscalerCore<THandle = GPUTexture> {
             this._pendingReset = false;
             this._frameResetSignal = null;
             this._depthIndex = 1 - this._depthIndex;
+            this._completeFrame();
         } else {
             this._guidesPending = true;
+            this._frameStage = 1;
+            this._frameUndispatched = false;
         }
     }
 
@@ -1121,18 +1224,16 @@ export class UpscalerCore<THandle = GPUTexture> {
                 `@pmndrs/upscaler: dispatchUpscale() requires the temporal path (got '${this._path}').`,
             );
         }
-        if (!this._guidesPending) {
-            throw new Error(
-                '@pmndrs/upscaler: call dispatchGuides() first (or use the all-in-one dispatch()).',
-            );
-        }
+        this._checkStage('late');
         if (!this._output || !this._outputGPU) {
             throw new Error('@pmndrs/upscaler: configure() must run before dispatchUpscale().');
         }
 
         // Staged from this call's inputs so color-dependent flags — reactive,
-        // external exposure — are right. Jitter and reset state are unchanged
-        // since the guides stage, so the two stage buffers stay coherent.
+        // external exposure — are right. Only the early stage can start a
+        // split frame (`_checkStage('late')`), so the frame, its jitter phase
+        // and its reset state are untouched between the two calls: both stage
+        // buffers describe the same frame.
         this._writeConstants(this._constantsLate, inputs, camera);
     }
 
@@ -1143,6 +1244,7 @@ export class UpscalerCore<THandle = GPUTexture> {
         this._frameResetSignal = null;
         this._historyIndex = 1 - this._historyIndex;
         this._depthIndex = 1 - this._depthIndex;
+        this._completeFrame();
     }
 
     /** Releases every GPU resource the core allocated (never the device). */
@@ -1153,6 +1255,9 @@ export class UpscalerCore<THandle = GPUTexture> {
         this._failures.clear();
         this._shadingEncoded = false;
         this._debugActive = false;
+        // A split frame in flight dies with the resources it would bind; no
+        // later call can finish it with released textures.
+        this._discardFrame();
         this._destroyTextures();
         this._constantsEarly?.dispose();
         this._constantsLate?.dispose();
@@ -1841,6 +1946,13 @@ export class UpscalerCore<THandle = GPUTexture> {
 
         }
 
+        // A reconfigure reallocates every ping-pong pair, so the published
+        // getters must resolve to fresh halves again — the indices are index
+        // positions, not values, and `resetHistory` has just cleared the
+        // history they pointed at.
+        this._latestDepthWrite = this._depthIndex;
+        this._latestHistoryWrite = this._historyIndex;
+
         this._guides =
             this._path === 'temporal' || guidesOnly ? this._buildGuides() : null;
     }
@@ -1932,5 +2044,10 @@ export class UpscalerCore<THandle = GPUTexture> {
             this._shadingBlockMemory.forEach((texture) => texture.destroy());
             this._shadingBlockMemory = null;
         }
+        // No released allocation may be resolved by a later frame's getters:
+        // the next `_allocateTextures` re-anchors the ping-pong indices, and a
+        // half index left pointing at a destroyed pair would be a stale read.
+        this._latestDepthWrite = 0;
+        this._latestHistoryWrite = 0;
     }
 }

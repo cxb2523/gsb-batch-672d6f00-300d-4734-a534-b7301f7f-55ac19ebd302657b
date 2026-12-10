@@ -165,22 +165,62 @@ at any time during the frame.
 Re-render the inputs under this frame's jitter every frame. A buffer rendered with
 a different offset (or none) reprojects as if it had this one, and history smears.
 
+### Frames
+
+The core keeps one frame identity across the monolithic and split forms, so any mix
+of the two behaves the same: `beginFrame()` opens a frame, and it **completes** with
+`dispatch()` / `encode()`, with `dispatchUpscale()` / `encodeUpscale()` on a split
+frame, or with `dispatchGuides()` / `encodeGuides()` on the `guides` path. A frame
+runs **at most one dispatch**; each stage may run **at most once**:
+
+- `dispatchGuides()` after a split frame's early stage throws (`… already ran this
+  frame`), and so does a monolithic `dispatch()` while one is in flight
+  (`… a split frame is in flight`).
+- `dispatchUpscale()` without the early stage in the same frame throws (`… call
+  dispatchGuides() first`).
+- A rejected call changes nothing: it throws before staging constants or encoding,
+  so the frame stays exactly where it was and the correct call still works.
+
+On the `temporal` path the split's early stage writes the geometry guides and the
+late stage reprojects the history those guides belong to, so the two stages must
+belong to one frame: the guidance products handed to effects and the output the
+same frame renders always come from the same camera, jitter phase and history
+state. On the `guides` path there is no late stage, so its `dispatchGuides()` is
+the whole frame.
+
+The core has no `endFrame()`, and a completed frame closes itself: without a
+following `beginFrame()` (a bare render loop that never advances the sequence), the
+next dispatch opens the next frame like any other.
+
 ### Held frames
 
-A frame counts once it dispatches: `dispatch()`, `encode()`, `dispatchGuides()` or
-`encodeGuides()`. If a `beginFrame()` is never followed by one before the next
-`beginFrame()` (an on-demand app redrawing only what it composites after the
-upscaler, a pipeline still compiling, a driver that bails for a frame), the next
-`beginFrame()` steps the sequence back before advancing and returns the same phase
-again. So any number of held frames leave `jitterPhase`, `jitterPrevious`, the frame
-index and a pending reset exactly as they were, and the next real frame reprojects
-against the phase its history was rendered with (issue #92). Two consequences for a
-driver:
+A frame completes only with a dispatch. If a `beginFrame()` is never followed by
+one before the next `beginFrame()` (an on-demand app redrawing only what it
+composites after the upscaler, a pipeline still compiling, a driver that bails for
+a frame), the next `beginFrame()` steps the sequence back before advancing and
+returns the same phase again. So any number of held frames leave `jitterPhase`,
+`jitterPrevious`, the frame index and a pending reset exactly as they were, and the
+next real frame reprojects against the phase its history was rendered with
+(issue #92). Two consequences for a driver:
 
 - Between a held frame and the next `beginFrame()`, the getters still read the held
   frame's (unconsumed) phase, which is the phase the next frame will use.
 - `resetHistory()` and `configure()` restart the sequence themselves; a held frame
   before them rolls nothing back.
+
+A **split frame that never gets its late stage** is dropped by the next
+`beginFrame()`, not finished later: its early stage ran but its late stage never
+accumulated anything, so it must not consume the phase the next frame reprojects
+against. The sequence steps back as for any unconsumed phase, `guidesPending` clears,
+and the next real frame is a complete frame. The dropped frame's
+guide writes are overwritten by the next frame's early stage, so nothing stale
+survives. A stage that finishes a *previously* abandoned frame is never possible —
+that frame is gone.
+
+`configure()` / `resetHistory()` / `dispose()` all drop any split frame in flight:
+their new state (textures, indices, reset) defines the next frame, and a stale
+`guidesPending` would otherwise make its `dispatchUpscale()` bind released textures.
+`guidesPending` is false after any of them.
 
 No call is needed to hold a frame: there is no `endFrame()` in the core, and the
 order of the camera restore and the dispatch doesn't matter.

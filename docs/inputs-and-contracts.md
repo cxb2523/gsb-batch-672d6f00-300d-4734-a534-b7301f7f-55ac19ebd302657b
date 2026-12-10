@@ -204,8 +204,11 @@ and `endFrame(camera)` removes it.
   `jitterPrevious` stays the phase the history was rendered with. Nothing to call;
   the camera's view offset is restored after a held render as after any other. Hold
   a linked `temporalGuides()` node too, or its `dispatchGuides()` counts as the
-  frame's dispatch and leaves a split frame in flight. Details:
-  [engine contract → Held frames](engine-contract.md#held-frames).
+  frame's dispatch; if the late stage never follows, the next `beginFrame()` drops
+  the abandoned split frame (no reset) and its early products are overwritten, so
+  the guides an effect sampled are never the ones a later output is built against.
+  Details: [engine contract → Held frames](engine-contract.md#held-frames) and
+  [Frames](engine-contract.md#frames).
 - **The input must be re-rendered under the jitter every frame.** Jitter buys
   reconstruction only if the color you dispatch was rendered with this frame's
   offset. If it wasn't (a buffer filled outside the jitter window, a pre-rendered

@@ -247,7 +247,10 @@ export class EveryTexelExposure {
                     { binding: 1, resource: { buffer: size.partials } },
                 ],
             });
-        }).then(() => { size.ready = true; });
+        // A resize superseded by a newer one must not flip `ready` on the
+        // newer size's `_size` (whose buffers may not exist yet), or a frame
+        // could encode against a stale DsParams/partials pair.
+        }).then(() => { if (this._size === size) size.ready = true; });
         return this._sizing;
     }
 
